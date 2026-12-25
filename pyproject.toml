@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "segovia-tube-mp3"
-version = "1.1.0"
+version = "1.1.1"
 description = "SegoviaTubeMP3 — Descarga audio de YouTube en MP3 (solo contenido con derechos / Creative Commons). Segovia Softworks."
 readme = "README.md"
 requires-python = ">=3.10"
