@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "segovia-tube-mp3"
+version = "1.0.0"
+description = "SegoviaTubeMP3 — Descarga audio de YouTube en MP3 (solo contenido con derechos / Creative Commons). Segovia Softworks."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "flet>=0.24.0",
+    "yt-dlp>=2024.8.6",
+]
+
+# Configuración de `flet build` (APK Android / iOS y paquetes de escritorio).
+# Docs: https://flet.dev/docs/publish/
+[tool.flet]
+org = "com.segoviasoftworks"
+product = "SegoviaTubeMP3"
+company = "Segovia Softworks"
+copyright = "Copyright (c) Segovia Softworks"
+
+[tool.flet.app]
+path = "src"
+module = "main"
+
+[tool.flet.android]
+# Permisos habituales para guardar en la carpeta de descargas del móvil.
+permission.internet = true
+permission.storage = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
