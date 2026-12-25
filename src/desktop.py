@@ -19,5 +19,14 @@ import flet as ft  # noqa: E402
 from main import main  # noqa: E402
 
 
+def _launch() -> None:
+    # flet 0.x usa ft.app(target=...); flet 1.x lo sustituyó por ft.run(...).
+    app_fn = getattr(ft, "app", None)
+    if app_fn is not None:
+        app_fn(target=main)
+    else:
+        ft.run(main)
+
+
 if __name__ == "__main__":
-    ft.app(target=main)
+    _launch()
