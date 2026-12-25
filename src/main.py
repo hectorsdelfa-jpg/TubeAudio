@@ -1,35 +1,25 @@
 """
 main.py — Interfaz gráfica Flet de SegoviaTubeMP3.
 
-La MISMA interfaz sirve para Windows, macOS y móvil (Android/iOS):
+La MISMA interfaz sirve para Windows, macOS y móvil (Android):
 Flet renderiza la misma app en las tres plataformas.
 
 Toda la lógica de descarga vive en downloader.py; aquí solo hay UI.
+
+Diseño defensivo (v1.2.0): la UI se construye dentro de main() con las
+importaciones pesadas hechas DESPUÉS de pintar un primer texto, y todo
+el arranque va envuelto en try/except: si algo falla al inicio, el error
+se muestra COMO TEXTO en la pantalla en vez de dejar la app en negro o
+sin ventana (que es lo que pasaba en Android y en el .exe de Windows).
 """
 
 from __future__ import annotations
 
 import threading
+import traceback
 from pathlib import Path
 
 import flet as ft
-
-try:  # Ejecución como paquete / desde src/
-    from downloader import (
-        QUALITIES,
-        DEFAULT_QUALITY,
-        DownloadError,
-        default_output_dir,
-        download,
-    )
-except ImportError:  # Ejecución con src/ en el path de otra forma
-    from src.downloader import (  # type: ignore
-        QUALITIES,
-        DEFAULT_QUALITY,
-        DownloadError,
-        default_output_dir,
-        download,
-    )
 
 APP_NAME = "SegoviaTubeMP3"
 LEGAL_FOOTER = (
@@ -39,7 +29,37 @@ LEGAL_FOOTER = (
 )
 
 
-def main(page: ft.Page) -> None:
+def _show_startup_error(page: ft.Page, exc: BaseException) -> None:
+    """Muestra el error de arranque como texto visible (nunca pantalla negra)."""
+    detail = "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+    try:
+        page.clean()
+        page.add(
+            ft.Text("SegoviaTubeMP3 no pudo arrancar.", size=18,
+                    weight=ft.FontWeight.BOLD),
+            ft.Text("Este es el error exacto (hazle una foto y mándasela "
+                    "a Segovia Softworks):", size=13),
+            ft.Text(detail, size=11, selectable=True),
+        )
+        page.update()
+    except Exception:
+        # Ni siquiera se pudo pintar el error: no hay nada más que hacer.
+        pass
+
+
+def _build_ui(page: ft.Page) -> None:
+    # Importación diferida a propósito: si downloader (o algo suyo) falla
+    # al importar, el error se captura y se muestra en pantalla.
+    from downloader import (
+        QUALITIES,
+        DEFAULT_QUALITY,
+        DownloadError,
+        default_output_dir,
+        download,
+    )
+
     page.title = APP_NAME
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 20
@@ -123,8 +143,6 @@ def main(page: ft.Page) -> None:
                 if not result.files:
                     log("No se anotó ningún archivo; revisa la carpeta de salida.")
             except DownloadError as exc:
-                # Incluye el caso de ffmpeg ausente en Android: mensaje
-                # claro en pantalla, nunca un cierre inesperado.
                 status_text.value = "⚠️ No se pudo descargar."
                 log(f"Error: {exc}")
             except Exception as exc:  # red de seguridad de la UI
@@ -140,6 +158,7 @@ def main(page: ft.Page) -> None:
 
     download_button.on_click = run_download
 
+    page.clean()
     page.add(
         ft.Text(APP_NAME, size=26, weight=ft.FontWeight.BOLD),
         ft.Text("Descarga audio de YouTube en MP3", size=14),
@@ -155,6 +174,22 @@ def main(page: ft.Page) -> None:
         ft.Divider(),
         ft.Text(LEGAL_FOOTER, size=11, italic=True),
     )
+
+
+def main(page: ft.Page) -> None:
+    # Primer pintado inmediato: pase lo que pase después, la pantalla
+    # nunca se queda en negro sin explicación.
+    try:
+        page.title = APP_NAME
+        page.theme_mode = ft.ThemeMode.DARK
+        page.add(ft.Text("Cargando SegoviaTubeMP3…", size=16))
+        page.update()
+    except Exception:
+        pass
+    try:
+        _build_ui(page)
+    except Exception as exc:
+        _show_startup_error(page, exc)
 
 
 if __name__ == "__main__":
