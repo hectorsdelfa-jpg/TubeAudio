@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.2] - 2026-12-25
+
+### Fixed
+- La build de Windows avanzaba ya hasta compilar, pero CMake abortaba: la máquina windows-latest de GitHub trae Visual Studio 2026 y Flutter 3.29 solo conoce hasta VS2022 (su plantilla pide el generador "Visual Studio 16 2019"). El trabajo de Windows pasa a la máquina windows-2022, que trae Visual Studio 2022.
+
 ## [1.2.1] - 2026-12-25
 
 ### Fixed
