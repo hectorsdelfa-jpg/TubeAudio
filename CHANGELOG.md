@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] - 2026-12-25
+
+### Fixed
+- La build de Windows con `flet build` moría antes de compilar: la consola del runner usa cp1252 y la interfaz de progreso de Flet imprime un carácter ● que esa codificación no admite (UnicodeEncodeError). Se fuerza UTF-8 en el workflow con PYTHONUTF8=1 y PYTHONIOENCODING=utf-8.
+
 ## [1.2.0] - 2026-12-25
 
 ### Changed
