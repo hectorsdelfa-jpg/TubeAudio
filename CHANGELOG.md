@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.1] - 2026-12-25
+
+### Fixed
+- Windows/macOS builds crashed at startup with "module 'flet' has no attribute 'app'": pip installed flet 1.2.0, which removed `ft.app`. Pinned flet to 0.28.3 (last stable 0.x) and made the launcher fall back to `ft.run` when `ft.app` is unavailable.
+
 ## [1.1.0] - 2026-12-25
 
 ### Added
