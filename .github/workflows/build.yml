@@ -24,6 +24,11 @@ permissions:
 env:
   FLUTTER_VERSION: "3.29.2"
   FLET_VERSION: "0.28.3"
+  # Sin esto, la consola de Windows (cp1252) revienta al imprimir el
+  # carácter ● de la interfaz de progreso de flet build (v1.2.0 caía
+  # con UnicodeEncodeError antes de compilar nada).
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   windows:
