@@ -33,7 +33,10 @@ env:
 jobs:
   windows:
     name: Windows (.exe)
-    runs-on: windows-latest
+    # windows-2022 trae Visual Studio 2022. La imagen windows-latest ya
+    # trae Visual Studio 2026, que Flutter 3.29 no conoce: su plantilla
+    # pide el generador "Visual Studio 16 2019" y CMake aborta (v1.2.1).
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v4
