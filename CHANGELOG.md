@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0] - 2026-12-25
+
+### Added
+- Interfaz paso a paso (1 · Pega el enlace, 2 · Elige la calidad, 3 · Pulsa el botón), botón de descarga grande y textos en lenguaje claro, pensada para quien no sabe mucho de informática.
+- Botón «Abrir la carpeta de la música» que abre directamente la carpeta donde se guardan las canciones (en el móvil enseña la ruta).
+- Limpieza automática de enlaces: si un enlace de vídeo trae una lista pegada (list=..., radios/mixes) y no se pidió la lista, se descarga solo la canción y se avisa; acepta enlaces youtu.be, Shorts, Live y music.youtube.com; si el enlace es solo de una lista, lo explica en vez de fallar en silencio.
+
 ## [1.3.0] - 2026-12-25
 
 ### Changed
