@@ -166,6 +166,96 @@ def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
     return find_ffmpeg(ffmpeg_location) is not None
 
 
+# ---------------------------------------------------------------------------
+# ffmpeg auto-descargado (respaldo de escritorio, v1.2.0)
+#
+# Las builds oficiales ya no dependen de que el empaquetado incluya bien
+# el binario: si en Windows/macOS no se encuentra ningún ffmpeg, la app
+# lo descarga UNA vez (build estático oficial) a una carpeta propia del
+# usuario y lo reutiliza en los siguientes arranques. En Android no se
+# intenta (los binarios externos no se pueden ejecutar de forma fiable).
+# ---------------------------------------------------------------------------
+
+_FFMPEG_CACHE_DIR = Path.home() / ".segoviatubemp3" / "ffmpeg"
+_ensure_ffmpeg_attempted = False
+
+
+def _ffmpeg_download_url() -> Optional[str]:
+    """URL del build estático de ffmpeg para esta plataforma de escritorio."""
+    if os.name == "nt":
+        return (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/"
+            "latest/ffmpeg-master-latest-win64-gpl.zip"
+        )
+    if sys.platform == "darwin":
+        return "https://evermeet.cx/ffmpeg/getrelease/zip"
+    return None
+
+
+def ensure_ffmpeg(
+    on_progress: Optional[ProgressCallback] = None,
+) -> Optional[str]:
+    """
+    Devuelve una ruta a ffmpeg, descargándolo una vez si hace falta.
+
+    - Si ya hay ffmpeg (empaquetado o en el PATH), lo devuelve tal cual.
+    - En Android devuelve None sin intentarlo.
+    - En Windows/macOS sin ffmpeg: lo descarga a ~/.segoviatubemp3/ffmpeg
+      (con aviso por el callback de progreso) y devuelve la ruta. Si la
+      descarga falla (sin red, URL caída…), devuelve None.
+    - Solo se intenta descargar una vez por proceso.
+    """
+    global _ensure_ffmpeg_attempted
+
+    found = find_ffmpeg()
+    if found:
+        return found
+    if is_android():
+        return None
+
+    binary_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    cached = _FFMPEG_CACHE_DIR / binary_name
+    if cached.is_file():
+        return str(cached)
+    if _ensure_ffmpeg_attempted:
+        return None
+    _ensure_ffmpeg_attempted = True
+
+    url = _ffmpeg_download_url()
+    if url is None:
+        return None
+
+    try:
+        import urllib.request
+        import zipfile
+
+        if on_progress is not None:
+            on_progress(
+                "processing",
+                None,
+                "Descargando ffmpeg (solo la primera vez)…",
+            )
+        _FFMPEG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        zip_path = _FFMPEG_CACHE_DIR / "ffmpeg-download.zip"
+        urllib.request.urlretrieve(url, zip_path)
+        with zipfile.ZipFile(zip_path) as archive:
+            members = [
+                name
+                for name in archive.namelist()
+                if Path(name).name == binary_name
+            ]
+            if not members:
+                return None
+            with archive.open(members[0]) as src, open(cached, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        zip_path.unlink(missing_ok=True)
+        if os.name != "nt":
+            cached.chmod(0o755)
+        return str(cached) if cached.is_file() else None
+    except Exception:
+        return None
+
+
 def ffmpeg_missing_message() -> str:
     """Mensaje claro (no un crash) cuando falta ffmpeg en escritorio."""
     return (
@@ -345,6 +435,10 @@ def download(
         )
 
     resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
+    if resolved_ffmpeg is None and not is_android():
+        # Respaldo v1.2.0: en escritorio, si el paquete no traía ffmpeg,
+        # se descarga una vez y se reutiliza (ver ensure_ffmpeg).
+        resolved_ffmpeg = ensure_ffmpeg(on_progress)
     convert_to_mp3 = resolved_ffmpeg is not None
     format_note = ""
     if not convert_to_mp3:
