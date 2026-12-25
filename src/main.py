@@ -106,7 +106,17 @@ def main(page: ft.Page) -> None:
                     download_playlist=bool(playlist_switch.value),
                     on_progress=on_progress,
                 )
-                status_text.value = "✅ Descarga completada."
+                if getattr(result, "converted_to_mp3", True):
+                    status_text.value = "✅ Descarga completada."
+                else:
+                    # Android sin ffmpeg: se guardó el audio tal cual
+                    # (m4a/webm), NO un MP3. Hay que decirlo claramente.
+                    note = (
+                        getattr(result, "format_note", "")
+                        or "Sin ffmpeg en el móvil: guardado en formato original."
+                    )
+                    status_text.value = f"✅ {note}"
+                    log(note)
                 log(f"Guardado en: {result.output_dir}")
                 for file_path in result.files:
                     log(f"• {Path(file_path).name}")
