@@ -1,5 +1,5 @@
 """
-downloader.py — Lógica de descarga de SegoviaTubeMP3 (sin interfaz gráfica).
+downloader.py — Lógica de descarga de TubeAudio (sin interfaz gráfica).
 
 Este módulo es independiente de la UI: puede usarse desde la app Flet,
 desde la versión de escritorio o desde un script/consola.
@@ -176,7 +176,7 @@ def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
 # intenta (los binarios externos no se pueden ejecutar de forma fiable).
 # ---------------------------------------------------------------------------
 
-_FFMPEG_CACHE_DIR = Path.home() / ".segoviatubemp3" / "ffmpeg"
+_FFMPEG_CACHE_DIR = Path.home() / ".tubeaudio" / "ffmpeg"
 _ensure_ffmpeg_attempted = False
 
 
@@ -200,7 +200,7 @@ def ensure_ffmpeg(
 
     - Si ya hay ffmpeg (empaquetado o en el PATH), lo devuelve tal cual.
     - En Android devuelve None sin intentarlo.
-    - En Windows/macOS sin ffmpeg: lo descarga a ~/.segoviatubemp3/ffmpeg
+    - En Windows/macOS sin ffmpeg: lo descarga a ~/.tubeaudio/ffmpeg
       (con aviso por el callback de progreso) y devuelve la ruta. Si la
       descarga falla (sin red, URL caída…), devuelve None.
     - Solo se intenta descargar una vez por proceso.
@@ -260,7 +260,7 @@ def ffmpeg_missing_message() -> str:
     """Mensaje claro (no un crash) cuando falta ffmpeg en escritorio."""
     return (
         "No se ha encontrado ffmpeg, que es necesario para convertir el "
-        "audio a MP3. Las versiones oficiales de SegoviaTubeMP3 para "
+        "audio a MP3. Las versiones oficiales de TubeAudio para "
         "Windows y macOS ya lo traen incluido; si ejecutas la app desde "
         "el código fuente, instala ffmpeg en tu sistema y reinicia la app."
     )
@@ -278,11 +278,11 @@ def default_output_dir() -> Path:
     """
     Carpeta de salida por defecto según la plataforma.
 
-    - Android: carpeta pública Download/SegoviaTubeMP3 si existe la ruta
+    - Android: carpeta pública Download/TubeAudio si existe la ruta
       típica de almacenamiento compartido; si no, la carpeta de descargas
       del usuario dentro de su home de la app.
-    - Escritorio (Windows/macOS/Linux): ~/Downloads/SegoviaTubeMP3
-      (con respaldo a ~/Music/SegoviaTubeMP3 y por último ~/SegoviaTubeMP3).
+    - Escritorio (Windows/macOS/Linux): ~/Downloads/TubeAudio
+      (con respaldo a ~/Music/TubeAudio y por último ~/TubeAudio).
     """
     # Android expone estas variables / rutas en la mayoría de runtimes.
     android_storage = os.environ.get("ANDROID_STORAGE") or os.environ.get(
@@ -291,16 +291,16 @@ def default_output_dir() -> Path:
     shared_download = Path("/storage/emulated/0/Download")
     if android_storage or shared_download.is_dir():
         base = shared_download if shared_download.is_dir() else Path(android_storage) / "Download"  # type: ignore[arg-type]
-        return base / "SegoviaTubeMP3"
+        return base / "TubeAudio"
 
     home = Path.home()
     downloads = home / "Downloads"
     if downloads.is_dir():
-        return downloads / "SegoviaTubeMP3"
+        return downloads / "TubeAudio"
     music = home / "Music"
     if music.is_dir():
-        return music / "SegoviaTubeMP3"
-    return home / "SegoviaTubeMP3"
+        return music / "TubeAudio"
+    return home / "TubeAudio"
 
 
 def normalize_quality(quality: str | int | None) -> str:
