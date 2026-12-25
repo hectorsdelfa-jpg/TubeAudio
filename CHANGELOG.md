@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0] - 2026-12-25
+
+### Changed
+- Empaquetado de escritorio: se abandona PyInstaller artesanal (la causa del bucle de procesos en Windows) y se pasa a `flet build` oficial para Windows, macOS y Android: la app va embebida en un ejecutable Flutter, sin procesos hijo de Python.
+- Arranque blindado: la interfaz pinta un primer texto al instante y cualquier error al arrancar se muestra como texto en pantalla, en vez de pantalla negra (Android) o ningún ventana (Windows).
+- ffmpeg en escritorio ya no depende del empaquetado: si no se encuentra, la app lo descarga una vez a ~/.segoviatubemp3/ffmpeg y lo reutiliza.
+
 ## [1.1.2] - 2026-12-25
 
 ### Fixed
