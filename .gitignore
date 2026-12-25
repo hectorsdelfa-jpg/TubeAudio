@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# Flet build
+.flet/
+build/apk/
+build/app/
+build/windows/
+build/macos/
+build/linux/
+
+# Descargas de la propia app (nunca subir MP3 al repo)
+*.mp3
+*.m4a
+*.webm
+*.part
+SegoviaTubeMP3/
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
