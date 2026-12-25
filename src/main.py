@@ -58,6 +58,7 @@ def _build_ui(page: ft.Page) -> None:
         DownloadError,
         default_output_dir,
         download,
+        open_output_folder,
     )
 
     page.title = APP_NAME
@@ -65,30 +66,40 @@ def _build_ui(page: ft.Page) -> None:
     page.padding = 20
     page.scroll = ft.ScrollMode.AUTO
 
+    quality_labels = {
+        "128": "Normal (128) · ocupa poco",
+        "192": "Buena (192) · recomendada",
+        "320": "Máxima (320) · lo mejor",
+    }
+
     url_field = ft.TextField(
-        label="URL de YouTube",
-        hint_text="Pega aquí el enlace del vídeo o de la playlist…",
+        label="Enlace de YouTube",
+        hint_text="Pega aquí el enlace (botón derecho → Pegar)",
         expand=True,
     )
 
     quality_dropdown = ft.Dropdown(
-        label="Calidad MP3",
+        label="Calidad del MP3",
         value=DEFAULT_QUALITY,
-        options=[ft.dropdown.Option(q, f"{q} kbps") for q in QUALITIES],
-        width=160,
+        options=[
+            ft.dropdown.Option(q, quality_labels.get(q, f"{q} kbps"))
+            for q in QUALITIES
+        ],
+        expand=True,
     )
 
-    playlist_switch = ft.Switch(label="Descargar playlist completa", value=False)
+    playlist_switch = ft.Switch(label="Descargar la lista entera", value=False)
 
     folder_field = ft.TextField(
-        label="Carpeta de salida",
+        label="Carpeta donde se guarda la música",
         value=str(default_output_dir()),
         expand=True,
     )
 
     progress_bar = ft.ProgressBar(value=0, visible=False)
-    status_text = ft.Text("Listo.")
-    log_list = ft.ListView(expand=True, spacing=4, auto_scroll=True, height=220)
+    status_text = ft.Text("Listo. Pega un enlace y pulsa el botón verde.",
+                          size=15)
+    log_list = ft.ListView(expand=True, spacing=4, auto_scroll=True, height=180)
 
     def log(message: str) -> None:
         log_list.controls.append(ft.Text(message, size=12))
@@ -104,7 +115,27 @@ def _build_ui(page: ft.Page) -> None:
         log(text)
         page.update()
 
-    download_button = ft.ElevatedButton("Descargar MP3")
+    download_button = ft.ElevatedButton(
+        content=ft.Text("DESCARGAR MP3", size=18, weight=ft.FontWeight.BOLD),
+        height=54,
+        expand=True,
+    )
+    open_folder_button = ft.ElevatedButton("Abrir la carpeta de la música")
+
+    def run_open_folder(_event) -> None:
+        folder_text = (folder_field.value or "").strip()
+        target = Path(folder_text) if folder_text else default_output_dir()
+        if open_output_folder(target):
+            status_text.value = f"Carpeta abierta: {target}"
+        else:
+            # En el móvil no se puede abrir el explorador desde la app:
+            # se enseña la ruta, que es lo que la persona necesita.
+            status_text.value = (
+                f"Tus canciones se guardan en: {target}"
+            )
+        page.update()
+
+    open_folder_button.on_click = run_open_folder
 
     def run_download(_event) -> None:
         url = (url_field.value or "").strip()
@@ -127,10 +158,8 @@ def _build_ui(page: ft.Page) -> None:
                     on_progress=on_progress,
                 )
                 if getattr(result, "converted_to_mp3", True):
-                    status_text.value = "✅ Descarga completada."
+                    status_text.value = "✅ ¡Hecho! Canción guardada."
                 else:
-                    # Android sin ffmpeg: se guardó el audio tal cual
-                    # (m4a/webm), NO un MP3. Hay que decirlo claramente.
                     note = (
                         getattr(result, "format_note", "")
                         or "Sin ffmpeg en el móvil: guardado en formato original."
@@ -158,18 +187,40 @@ def _build_ui(page: ft.Page) -> None:
 
     download_button.on_click = run_download
 
+    def step_title(text: str) -> ft.Text:
+        return ft.Text(text, size=16, weight=ft.FontWeight.BOLD)
+
+    def hint(text: str) -> ft.Text:
+        return ft.Text(text, size=12, italic=True)
+
     page.clean()
     page.add(
-        ft.Text(APP_NAME, size=26, weight=ft.FontWeight.BOLD),
-        ft.Text("Descarga audio de YouTube en MP3", size=14),
+        ft.Text(APP_NAME, size=28, weight=ft.FontWeight.BOLD),
+        ft.Text("Descarga canciones de YouTube en MP3, sin complicaciones.",
+                size=14),
+        ft.Divider(),
+        step_title("1 · Pega el enlace de YouTube"),
         ft.Row([url_field]),
-        ft.Row([quality_dropdown, playlist_switch]),
-        ft.Row([folder_field]),
-        download_button,
+        hint("Vale cualquier enlace: un vídeo, un Short o uno con cosas "
+             "raras pegadas. Si trae una lista y solo quieres la canción, "
+             "la app lo limpia sola."),
+        step_title("2 · Elige la calidad"),
+        ft.Row([quality_dropdown]),
+        ft.Row([
+            playlist_switch,
+            ft.Text("Solo si el enlace es de una lista y la quieres entera",
+                    size=12),
+        ]),
+        step_title("3 · Pulsa el botón"),
+        ft.Row([download_button]),
         progress_bar,
         status_text,
         ft.Divider(),
-        ft.Text("Registro", size=16, weight=ft.FontWeight.BOLD),
+        step_title("Dónde va la música"),
+        ft.Row([folder_field]),
+        ft.Row([open_folder_button]),
+        ft.Divider(),
+        ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
         log_list,
         ft.Divider(),
         ft.Text(LEGAL_FOOTER, size=11, italic=True),
