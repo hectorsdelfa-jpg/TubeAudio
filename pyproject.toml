@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "segovia-tube-mp3"
-version = "1.0.0"
+version = "1.1.0"
 description = "SegoviaTubeMP3 — Descarga audio de YouTube en MP3 (solo contenido con derechos / Creative Commons). Segovia Softworks."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,6 +25,14 @@ copyright = "Copyright (c) Segovia Softworks"
 [tool.flet.app]
 path = "src"
 module = "main"
+
+# ffmpeg en Android: Flet empaqueta el directorio de la app (src/) dentro
+# del APK. El workflow de GitHub Actions, SOLO si existe un binario
+# estático de ffmpeg para Android arm64 en assets/ffmpeg/ffmpeg del repo,
+# lo copia a src/assets/ffmpeg/ffmpeg antes de `flet build apk`, y
+# downloader.py lo busca exactamente en esa ruta relativa
+# (assets/ffmpeg/ffmpeg junto al código). Si no hay binario, la app
+# Android guarda el audio en su formato original (ver README).
 
 [tool.flet.android]
 # Permisos habituales para guardar en la carpeta de descargas del móvil.
