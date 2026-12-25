@@ -52,7 +52,7 @@ jobs:
           Get-ChildItem ffmpeg
 
       - name: Build .exe with PyInstaller (ffmpeg bundled inside)
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --add-binary "ffmpeg/ffmpeg.exe;." src/desktop.py
+        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --collect-all flet --add-binary "ffmpeg/ffmpeg.exe;." src/desktop.py
 
       - name: Zip the Windows build
         shell: powershell
@@ -103,7 +103,7 @@ jobs:
           ls -la ffmpeg/
 
       - name: Build .app with PyInstaller (ffmpeg bundled inside)
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --add-binary "ffmpeg/ffmpeg:." src/desktop.py
+        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --collect-all flet --add-binary "ffmpeg/ffmpeg:." src/desktop.py
 
       - name: Zip the .app bundle
         run: |
@@ -128,9 +128,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
