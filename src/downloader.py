@@ -256,6 +256,106 @@ def ensure_ffmpeg(
         return None
 
 
+# ---------------------------------------------------------------------------
+# Limpieza de enlaces de YouTube (v1.4.0)
+# ---------------------------------------------------------------------------
+
+import re as _re
+from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs
+
+_VIDEO_ID_RE = _re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _extract_video_id(parsed, query) -> str | None:
+    """Saca el ID del vídeo de las formas habituales de enlace de YouTube."""
+    candidate = (query.get("v") or [None])[0]
+    if candidate and _VIDEO_ID_RE.match(candidate):
+        return candidate
+    host = (parsed.netloc or "").lower()
+    parts = [seg for seg in (parsed.path or "").split("/") if seg]
+    if host.endswith("youtu.be") and parts and _VIDEO_ID_RE.match(parts[0]):
+        return parts[0]
+    if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+        if _VIDEO_ID_RE.match(parts[1]):
+            return parts[1]
+    return None
+
+
+def clean_youtube_url(url: str, download_playlist: bool = False):
+    """
+    Deja el enlace listo para yt-dlp y explica qué se ha tocado.
+
+    - Si el enlace es de un vídeo pero trae pegada una lista (parámetro
+      list=..., típico de radios/mixes o al copiar desde una playlist) y
+      NO se pidió la lista, se quita la lista: se descarga SOLO la
+      canción. Si se pidió la lista, se deja vídeo + lista limpios.
+    - Acepta youtu.be, /shorts/, /live/, music.youtube.com, etc.
+    - Si el enlace es SOLO de una lista y no se pidió descargarla,
+      lanza DownloadError con un mensaje que cualquiera entiende.
+
+    Devuelve (url_limpia, nota_o_None).
+    """
+    raw = (url or "").strip()
+    try:
+        parsed = _urlparse(raw)
+        query = _parse_qs(parsed.query)
+    except Exception:
+        return raw, None
+
+    video_id = _extract_video_id(parsed, query)
+    list_id = (query.get("list") or [None])[0]
+    if not list_id and (parsed.path or "").startswith("/playlist"):
+        list_id = (query.get("list") or [None])[0]
+
+    if video_id:
+        base = f"https://www.youtube.com/watch?v={video_id}"
+        if list_id and download_playlist:
+            return f"{base}&list={list_id}", None
+        if list_id and not download_playlist:
+            return base, (
+                "El enlace traía una lista pegada: descargo solo la "
+                "canción. Si querías la lista entera, enciende la opción "
+                "de la lista y vuelve a darle."
+            )
+        return base, None
+
+    if list_id:
+        if download_playlist:
+            return f"https://www.youtube.com/playlist?list={list_id}", None
+        raise DownloadError(
+            "Ese enlace es de una lista de reproducción, no de una "
+            "canción suelta. Enciende la opción «Descargar la lista "
+            "entera» o pega el enlace de una canción."
+        )
+
+    return raw, None
+
+
+def open_output_folder(folder) -> bool:
+    """
+    Abre la carpeta de salida en el explorador del sistema (escritorio).
+    En Android no hay explorador accesible así: devuelve False y la UI
+    enseña la ruta. Nunca lanza: cualquier fallo devuelve False.
+    """
+    try:
+        target = Path(folder).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        if is_android():
+            return False
+        if os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+            return True
+        import subprocess
+
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return True
+    except Exception:
+        return False
+
+
 def ffmpeg_missing_message() -> str:
     """Mensaje claro (no un crash) cuando falta ffmpeg en escritorio."""
     return (
@@ -428,11 +528,17 @@ def download(
     También lanza DownloadError si la URL no parece válida, si yt-dlp no
     está instalado o si yt-dlp no puede completar la descarga.
     """
-    clean_url = (url or "").strip()
-    if not is_probably_url(clean_url):
+    raw_url = (url or "").strip()
+    if not is_probably_url(raw_url):
         raise DownloadError(
-            "Pega una URL válida de YouTube (debe empezar por https://)."
+            "Eso no parece un enlace de YouTube. Copia el enlace del "
+            "vídeo desde YouTube y pégalo tal cual."
         )
+    # v1.4.0: limpia el enlace (quita listas pegadas si no se pidieron,
+    # acepta enlaces cortos, de Shorts, etc.) y avisa de lo que ha hecho.
+    clean_url, clean_note = clean_youtube_url(raw_url, download_playlist)
+    if clean_note and on_progress is not None:
+        on_progress("processing", None, clean_note)
 
     resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
     if resolved_ffmpeg is None and not is_android():
