@@ -1,6 +1,6 @@
-# SegoviaTubeMP3
+# TubeAudio
 
-[![Build](https://github.com/hectorsdelfa-jpg/tube-mp3/actions/workflows/build.yml/badge.svg)](https://github.com/hectorsdelfa-jpg/tube-mp3/actions/workflows/build.yml)
+[![Build](https://github.com/hectorsdelfa-jpg/TubeAudio/actions/workflows/build.yml/badge.svg)](https://github.com/hectorsdelfa-jpg/TubeAudio/actions/workflows/build.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Android-green)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
@@ -23,13 +23,13 @@ la interfaz y llama a esa lógica.
 
 ## ⬇️ Descargar la app (sin instalar nada)
 
-1. Ve a la pestaña **[Releases](https://github.com/hectorsdelfa-jpg/tube-mp3/releases)**
+1. Ve a la pestaña **[Releases](https://github.com/hectorsdelfa-jpg/TubeAudio/releases)**
    de este repositorio.
 2. Descarga el archivo de tu plataforma:
-   - 🪟 **Windows:** `SegoviaTubeMP3-Windows.zip` → descomprimir y abrir
-     `SegoviaTubeMP3.exe`.
-   - 🍎 **macOS:** `SegoviaTubeMP3-macOS.zip` → descomprimir y abrir
-     `SegoviaTubeMP3.app` (si Gatekeeper lo frena por no estar firmado:
+   - 🪟 **Windows:** `TubeAudio-Windows.zip` → descomprimir y abrir
+     `TubeAudio.exe`.
+   - 🍎 **macOS:** `TubeAudio-macOS.zip` → descomprimir y abrir
+     `TubeAudio.app` (si Gatekeeper lo frena por no estar firmado:
      clic derecho → Abrir).
    - 📱 **Android:** el archivo `.apk` → instalarlo en el móvil
      (puede pedir permitir «instalar apps desconocidas» para el navegador).
@@ -71,8 +71,8 @@ cada persona haga de esta herramienta.
 - Pegar la URL de un vídeo (o de una playlist) y descargar en MP3.
 - Selector de calidad: **128 / 192 / 320 kbps**.
 - Interruptor para descargar la **playlist completa** o solo el vídeo.
-- Carpeta de salida configurable (por defecto, `Descargas/SegoviaTubeMP3`;
-  en Android, la carpeta pública `Download/SegoviaTubeMP3`).
+- Carpeta de salida configurable (por defecto, `Descargas/TubeAudio`;
+  en Android, la carpeta pública `Download/TubeAudio`).
 - Barra de progreso, estado en directo y registro de actividad en pantalla.
 - MP3 con **miniatura incrustada y metadatos** (título, etc.) vía ffmpeg.
 - Tema oscuro e interfaz en español.
@@ -99,8 +99,8 @@ cada persona haga de esta herramienta.
 ## ▶️ Ejecutar en desarrollo
 
 ```bash
-git clone https://github.com/hectorsdelfa-jpg/tube-mp3.git
-cd tube-mp3
+git clone https://github.com/hectorsdelfa-jpg/TubeAudio.git
+cd TubeAudio
 python -m venv .venv
 # Windows:  .venv\Scripts\activate
 # macOS/Linux:  source .venv/bin/activate
@@ -114,7 +114,7 @@ flet run src/main.py
 ### Automático (recomendado): GitHub Actions
 
 Al hacer **push a `main`** (o lanzar manualmente el workflow desde la
-pestaña *Actions* → *Build SegoviaTubeMP3* → *Run workflow*), el workflow
+pestaña *Actions* → *Build TubeAudio* → *Run workflow*), el workflow
 `.github/workflows/build.yml` compila **las tres plataformas a la vez** y
 sube cada resultado como *artifact* descargable. Los jobs de escritorio
 descargan un ffmpeg estático (BtbN en Windows, evermeet.cx en macOS) y
@@ -124,8 +124,8 @@ lo **empaquetan dentro** de la app con PyInstaller. Al publicar un
 
 | Job | Sistema | Resultado |
 | --- | --- | --- |
-| `windows` | `windows-latest` (PyInstaller, ffmpeg de BtbN incluido) | `SegoviaTubeMP3.exe` / `SegoviaTubeMP3-Windows.zip` |
-| `macos` | `macos-latest` (PyInstaller, ffmpeg de evermeet incluido) | `SegoviaTubeMP3.app` en `SegoviaTubeMP3-macOS.zip` |
+| `windows` | `windows-latest` (PyInstaller, ffmpeg de BtbN incluido) | `TubeAudio.exe` / `TubeAudio-Windows.zip` |
+| `macos` | `macos-latest` (PyInstaller, ffmpeg de evermeet incluido) | `TubeAudio.app` en `TubeAudio-macOS.zip` |
 | `android` | `ubuntu-latest` (`flet build apk`) | APK de Android |
 
 ### Manual
@@ -134,16 +134,16 @@ lo **empaquetan dentro** de la app con PyInstaller. Al publicar un
 
 ```bash
 pip install -r requirements.txt pyinstaller
-pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 src/desktop.py
-# Resultado: dist\SegoviaTubeMP3\SegoviaTubeMP3.exe
+pyinstaller --noconfirm --windowed --name TubeAudio src/desktop.py
+# Resultado: dist\TubeAudio\TubeAudio.exe
 ```
 
 **macOS (PyInstaller, ejecutado en macOS):**
 
 ```bash
 pip install -r requirements.txt pyinstaller
-pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 src/desktop.py
-# Resultado: dist/SegoviaTubeMP3.app
+pyinstaller --noconfirm --windowed --name TubeAudio src/desktop.py
+# Resultado: dist/TubeAudio.app
 ```
 
 **Android (Flet, requiere JDK 17 y Flutter, que instala el workflow):**
@@ -162,7 +162,7 @@ flet build apk
 ## 🗂️ Estructura del proyecto
 
 ```text
-tube-mp3/
+TubeAudio/
 ├── .github/workflows/build.yml   # Builds automáticas: Windows, macOS, Android
 ├── src/
 │   ├── downloader.py             # Lógica de descarga (yt-dlp + ffmpeg), sin UI
