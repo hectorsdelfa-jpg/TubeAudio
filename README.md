@@ -21,6 +21,38 @@ la interfaz y llama a esa lógica.
 
 ---
 
+## ⬇️ Descargar la app (sin instalar nada)
+
+1. Ve a la pestaña **[Releases](https://github.com/hectorsdelfa-jpg/tube-mp3/releases)**
+   de este repositorio.
+2. Descarga el archivo de tu plataforma:
+   - 🪟 **Windows:** `SegoviaTubeMP3-Windows.zip` → descomprimir y abrir
+     `SegoviaTubeMP3.exe`.
+   - 🍎 **macOS:** `SegoviaTubeMP3-macOS.zip` → descomprimir y abrir
+     `SegoviaTubeMP3.app` (si Gatekeeper lo frena por no estar firmado:
+     clic derecho → Abrir).
+   - 📱 **Android:** el archivo `.apk` → instalarlo en el móvil
+     (puede pedir permitir «instalar apps desconocidas» para el navegador).
+3. Listo: **no hay que instalar Python, ni yt-dlp, ni ffmpeg.**
+
+> Las builds de **Windows y macOS llevan ffmpeg INCLUIDO** dentro del
+> paquete: la app lo encuentra sola al arrancar y convierte a MP3 sin
+> que instales nada.
+>
+> 📱 **Android, con honestidad:** el APK de Flet no incluye ffmpeg de
+> serie. La app busca un ffmpeg empaquetado en `assets/ffmpeg/` dentro
+> del paquete; si no lo hay (o Android impide ejecutarlo, algo que solo
+> se puede confirmar en un móvil real), la app **no falla**: descarga el
+> audio y lo guarda en su **formato original** (m4a/webm), avisándolo
+> en pantalla con el mensaje «Sin ffmpeg en el móvil: guardado en
+> formato original…». La conversión a MP3 garantizada hoy es la de las
+> versiones de escritorio.
+>
+> En las ejecuciones normales de GitHub Actions (sin tag), los mismos
+> archivos quedan como *artifacts* descargables en la pestaña *Actions*.
+
+---
+
 ## ⚖️ Aviso legal
 
 Usa esta aplicación **solo con contenido sobre el que tengas derechos**:
@@ -44,17 +76,25 @@ cada persona haga de esta herramienta.
 - Barra de progreso, estado en directo y registro de actividad en pantalla.
 - MP3 con **miniatura incrustada y metadatos** (título, etc.) vía ffmpeg.
 - Tema oscuro e interfaz en español.
-- Si falta **ffmpeg** (típico en Android si la build no lo incluye), la app
-  muestra un mensaje claro explicándolo, en lugar de cerrarse.
+- Búsqueda automática de ffmpeg: primero el **empaquetado con la app**
+  (las builds oficiales de Windows/macOS lo traen dentro) y después el
+  del sistema (PATH).
+- En Android, si no hay ffmpeg utilizable, guarda el audio en su
+  **formato original** (m4a/webm) y lo avisa en pantalla, en lugar de
+  cerrarse o dar un error.
 
 ## 🧰 Requisitos
 
-- Python 3.10 o superior.
-- **ffmpeg** instalado y en el PATH (necesario para convertir a MP3):
-  - Windows: `winget install Gyan.FFmpeg`
-  - macOS: `brew install ffmpeg`
-  - Linux: `sudo apt install ffmpeg`
-  - Android: debe ir incluido en la build; si no está, la app lo avisa.
+- Para **usar las descargas oficiales** (Releases): ninguno. Windows y
+  macOS ya incluyen ffmpeg dentro del paquete.
+- Solo para **ejecutar desde el código fuente** necesitas:
+  - Python 3.10 o superior y `pip install -r requirements.txt`.
+  - **ffmpeg** instalado y en el PATH (para convertir a MP3):
+    - Windows: `winget install Gyan.FFmpeg`
+    - macOS: `brew install ffmpeg`
+    - Linux: `sudo apt install ffmpeg`
+  - En Android desde el código: sin un ffmpeg en `assets/ffmpeg/`, la
+    app usa el respaldo de formato original descrito arriba.
 
 ## ▶️ Ejecutar en desarrollo
 
@@ -76,12 +116,16 @@ flet run src/main.py
 Al hacer **push a `main`** (o lanzar manualmente el workflow desde la
 pestaña *Actions* → *Build SegoviaTubeMP3* → *Run workflow*), el workflow
 `.github/workflows/build.yml` compila **las tres plataformas a la vez** y
-sube cada resultado como *artifact* descargable:
+sube cada resultado como *artifact* descargable. Los jobs de escritorio
+descargan un ffmpeg estático (BtbN en Windows, evermeet.cx en macOS) y
+lo **empaquetan dentro** de la app con PyInstaller. Al publicar un
+**tag** (p. ej. `v1.1.0`), los mismos archivos se adjuntan además a la
+**GitHub Release** de ese tag, que es la descarga fácil para cualquiera.
 
 | Job | Sistema | Resultado |
 | --- | --- | --- |
-| `windows` | `windows-latest` (PyInstaller) | `SegoviaTubeMP3.exe` |
-| `macos` | `macos-latest` (PyInstaller) | `SegoviaTubeMP3.app` en un `.zip` |
+| `windows` | `windows-latest` (PyInstaller, ffmpeg de BtbN incluido) | `SegoviaTubeMP3.exe` / `SegoviaTubeMP3-Windows.zip` |
+| `macos` | `macos-latest` (PyInstaller, ffmpeg de evermeet incluido) | `SegoviaTubeMP3.app` en `SegoviaTubeMP3-macOS.zip` |
 | `android` | `ubuntu-latest` (`flet build apk`) | APK de Android |
 
 ### Manual
@@ -124,6 +168,7 @@ tube-mp3/
 │   ├── downloader.py             # Lógica de descarga (yt-dlp + ffmpeg), sin UI
 │   ├── main.py                   # Interfaz Flet (la misma en las 3 plataformas)
 │   └── desktop.py                # Entrada de escritorio para PyInstaller
+├── assets/ffmpeg/                # (Opcional) ffmpeg estático Android arm64
 ├── requirements.txt              # flet, yt-dlp
 ├── pyproject.toml                # Config de flet build (com.segoviasoftworks)
 ├── CHANGELOG.md
