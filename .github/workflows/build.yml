@@ -1,11 +1,14 @@
-# Build SegoviaTubeMP3 — Windows (.exe), macOS (.app) y Android (APK).
+# Build SegoviaTubeMP3 — Windows, macOS y Android con `flet build` OFICIAL.
 #
-# Las builds de escritorio INCLUYEN ffmpeg dentro del paquete (la app lo
-# busca junto al ejecutable al arrancar), así que el usuario no tiene que
-# instalar nada. En cada push a main los resultados quedan como artifacts
-# de la ejecución; al publicar un tag (p. ej. v1.1.0) los mismos archivos
-# se adjuntan además a la GitHub Release de ese tag, que es la forma
-# fácil de descargarlos: repo → Releases → elegir archivo.
+# Desde v1.2.0 se usa el empaquetado oficial de Flet para las tres
+# plataformas (la app Python va embebida en un ejecutable Flutter).
+# El PyInstaller artesanal anterior causaba un bucle infinito de
+# procesos en Windows y por eso se abandonó.
+#
+# Flutter se fija a 3.29.2: es la línea contra la que está construido
+# Flet 0.28.3; dejar Flutter "a la última" rompía los APK (pantalla
+# negra). ffmpeg ya no se empaqueta: en escritorio la app lo descarga
+# una sola vez si no lo encuentra (ver downloader.ensure_ffmpeg).
 
 name: Build SegoviaTubeMP3
 
@@ -17,6 +20,10 @@ on:
 
 permissions:
   contents: write
+
+env:
+  FLUTTER_VERSION: "3.29.2"
+  FLET_VERSION: "0.28.3"
 
 jobs:
   windows:
@@ -31,38 +38,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+
+      - name: Install Flet
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install flet==${{ env.FLET_VERSION }}
 
-      - name: Download static ffmpeg (BtbN FFmpeg-Builds)
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
-          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-dist -Force
-          New-Item -ItemType Directory -Force -Path ffmpeg | Out-Null
-          $ffmpegExe = Get-ChildItem -Path ffmpeg-dist -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          if (-not $ffmpegExe) { throw "ffmpeg.exe not found in the BtbN archive" }
-          Copy-Item -Path $ffmpegExe.FullName -Destination ffmpeg\ffmpeg.exe
-          $ffprobeExe = Get-ChildItem -Path ffmpeg-dist -Recurse -Filter ffprobe.exe | Select-Object -First 1
-          if ($ffprobeExe) { Copy-Item -Path $ffprobeExe.FullName -Destination ffmpeg\ffprobe.exe }
-          Get-ChildItem ffmpeg
-
-      - name: Build .exe with PyInstaller (ffmpeg bundled inside)
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --collect-all flet --add-binary "ffmpeg/ffmpeg.exe;." src/desktop.py
+      - name: Build Windows app with flet build
+        run: flet build windows -v
 
       - name: Zip the Windows build
         shell: powershell
-        run: Compress-Archive -Path dist\SegoviaTubeMP3 -DestinationPath SegoviaTubeMP3-Windows.zip -Force
+        run: Compress-Archive -Path build\windows\* -DestinationPath SegoviaTubeMP3-Windows.zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: SegoviaTubeMP3-Windows
-          path: dist/SegoviaTubeMP3/
+          path: SegoviaTubeMP3-Windows.zip
           if-no-files-found: error
 
       - name: Attach Windows build to GitHub Release
@@ -83,45 +81,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+
+      - name: Install Flet
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install flet==${{ env.FLET_VERSION }}
 
-      - name: Download static ffmpeg (evermeet.cx, latest release)
-        run: |
-          mkdir -p ffmpeg
-          if curl -fL "https://evermeet.cx/ffmpeg/getrelease/zip" -o /tmp/ffmpeg-evermeet.zip; then
-            unzip -o /tmp/ffmpeg-evermeet.zip -d /tmp/ffmpeg-evermeet
-            cp /tmp/ffmpeg-evermeet/ffmpeg ffmpeg/ffmpeg
-          else
-            echo "evermeet.cx download failed; falling back to Homebrew ffmpeg"
-            brew install ffmpeg
-            cp "$(command -v ffmpeg)" ffmpeg/ffmpeg
-          fi
-          chmod +x ffmpeg/ffmpeg
-          ls -la ffmpeg/
-
-      - name: Build .app with PyInstaller (ffmpeg bundled inside)
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --collect-all flet --add-binary "ffmpeg/ffmpeg:." src/desktop.py
+      - name: Build macOS app with flet build
+        run: flet build macos -v
 
       - name: Zip the .app bundle
         run: |
-          cd dist
-          zip -r SegoviaTubeMP3-macOS.zip SegoviaTubeMP3.app
+          cd build/macos
+          zip -r ../../SegoviaTubeMP3-macOS.zip *.app
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: SegoviaTubeMP3-macOS
-          path: dist/SegoviaTubeMP3-macOS.zip
+          path: SegoviaTubeMP3-macOS.zip
           if-no-files-found: error
 
       - name: Attach macOS build to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/SegoviaTubeMP3-macOS.zip
+          files: SegoviaTubeMP3-macOS.zip
 
   android:
     name: Android (APK)
@@ -139,6 +129,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
 
       - name: Set up Python
@@ -146,23 +137,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Install Flet
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      # ffmpeg para Android: SOLO si en el repo existe un binario estático
-      # arm64 en assets/ffmpeg/ffmpeg. Se coloca junto al código de la app
-      # (src/assets/ffmpeg/ffmpeg), que es donde downloader.py lo busca al
-      # ejecutarse dentro del APK. Si el archivo no está, este paso se
-      # salta y la app usará el respaldo sin conversión (formato original).
-      - name: Stage bundled ffmpeg for Android (only if present in repo)
-        if: hashFiles('assets/ffmpeg/ffmpeg') != ''
-        run: |
-          mkdir -p src/assets/ffmpeg
-          cp assets/ffmpeg/ffmpeg src/assets/ffmpeg/ffmpeg
-          chmod +x src/assets/ffmpeg/ffmpeg
-          ls -la src/assets/ffmpeg/
+          pip install flet==${{ env.FLET_VERSION }}
 
       - name: Build APK with Flet
         run: flet build apk -v
