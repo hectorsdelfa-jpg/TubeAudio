@@ -8,8 +8,15 @@ main.py en modo escritorio; no duplica lógica ni interfaz.
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 from pathlib import Path
+
+# CRÍTICO en Windows con PyInstaller: Flet usa multiprocessing (spawn) para
+# su servidor interno. Sin freeze_support(), el .exe hijo se ejecuta entero
+# otra vez en bucle (cientos de procesos, ninguna ventana). Debe llamarse
+# antes de importar flet y de lanzar la app.
+multiprocessing.freeze_support()
 
 # Permite ejecutar tanto desde la raíz del repo como desde src/.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
