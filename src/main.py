@@ -158,4 +158,8 @@ def main(page: ft.Page) -> None:
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    _app_fn = getattr(ft, "app", None)
+    if _app_fn is not None:
+        _app_fn(target=main)
+    else:
+        ft.run(main)
