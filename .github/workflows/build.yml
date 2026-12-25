@@ -1,4 +1,4 @@
-# Build SegoviaTubeMP3 — Windows, macOS y Android con `flet build` OFICIAL.
+# Build TubeAudio — Windows, macOS y Android con `flet build` OFICIAL.
 #
 # Desde v1.2.0 se usa el empaquetado oficial de Flet para las tres
 # plataformas (la app Python va embebida en un ejecutable Flutter).
@@ -10,7 +10,7 @@
 # negra). ffmpeg ya no se empaqueta: en escritorio la app lo descarga
 # una sola vez si no lo encuentra (ver downloader.ensure_ffmpeg).
 
-name: Build SegoviaTubeMP3
+name: Build TubeAudio
 
 on:
   push:
@@ -62,20 +62,20 @@ jobs:
 
       - name: Zip the Windows build
         shell: powershell
-        run: Compress-Archive -Path build\windows\* -DestinationPath SegoviaTubeMP3-Windows.zip -Force
+        run: Compress-Archive -Path build\windows\* -DestinationPath TubeAudio-Windows.zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SegoviaTubeMP3-Windows
-          path: SegoviaTubeMP3-Windows.zip
+          name: TubeAudio-Windows
+          path: TubeAudio-Windows.zip
           if-no-files-found: error
 
       - name: Attach Windows build to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: SegoviaTubeMP3-Windows.zip
+          files: TubeAudio-Windows.zip
 
   macos:
     name: macOS (.app)
@@ -106,20 +106,20 @@ jobs:
       - name: Zip the .app bundle
         run: |
           cd build/macos
-          zip -r ../../SegoviaTubeMP3-macOS.zip *.app
+          zip -r ../../TubeAudio-macOS.zip *.app
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SegoviaTubeMP3-macOS
-          path: SegoviaTubeMP3-macOS.zip
+          name: TubeAudio-macOS
+          path: TubeAudio-macOS.zip
           if-no-files-found: error
 
       - name: Attach macOS build to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: SegoviaTubeMP3-macOS.zip
+          files: TubeAudio-macOS.zip
 
   android:
     name: Android (APK)
@@ -156,7 +156,7 @@ jobs:
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SegoviaTubeMP3-Android
+          name: TubeAudio-Android
           path: build/apk/*.apk
           if-no-files-found: error
 
