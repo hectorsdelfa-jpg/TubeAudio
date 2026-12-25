@@ -1,5 +1,5 @@
 """
-main.py — Interfaz gráfica Flet de SegoviaTubeMP3.
+main.py — Interfaz gráfica Flet de TubeAudio.
 
 La MISMA interfaz sirve para Windows, macOS y móvil (Android):
 Flet renderiza la misma app en las tres plataformas.
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import flet as ft
 
-APP_NAME = "SegoviaTubeMP3"
+APP_NAME = "TubeAudio"
 LEGAL_FOOTER = (
     "Usa esta app solo con contenido sobre el que tengas derechos: "
     "tus propios vídeos, Creative Commons o dominio público. "
@@ -37,7 +37,7 @@ def _show_startup_error(page: ft.Page, exc: BaseException) -> None:
     try:
         page.clean()
         page.add(
-            ft.Text("SegoviaTubeMP3 no pudo arrancar.", size=18,
+            ft.Text("TubeAudio no pudo arrancar.", size=18,
                     weight=ft.FontWeight.BOLD),
             ft.Text("Este es el error exacto (hazle una foto y mándasela "
                     "a Segovia Softworks):", size=13),
@@ -182,7 +182,7 @@ def main(page: ft.Page) -> None:
     try:
         page.title = APP_NAME
         page.theme_mode = ft.ThemeMode.DARK
-        page.add(ft.Text("Cargando SegoviaTubeMP3…", size=16))
+        page.add(ft.Text("Cargando TubeAudio…", size=16))
         page.update()
     except Exception:
         pass
