@@ -1,9 +1,22 @@
+# Build SegoviaTubeMP3 — Windows (.exe), macOS (.app) y Android (APK).
+#
+# Las builds de escritorio INCLUYEN ffmpeg dentro del paquete (la app lo
+# busca junto al ejecutable al arrancar), así que el usuario no tiene que
+# instalar nada. En cada push a main los resultados quedan como artifacts
+# de la ejecución; al publicar un tag (p. ej. v1.1.0) los mismos archivos
+# se adjuntan además a la GitHub Release de ese tag, que es la forma
+# fácil de descargarlos: repo → Releases → elegir archivo.
+
 name: Build SegoviaTubeMP3
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -23,8 +36,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build .exe with PyInstaller
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 src/desktop.py
+      - name: Download static ffmpeg (BtbN FFmpeg-Builds)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-dist -Force
+          New-Item -ItemType Directory -Force -Path ffmpeg | Out-Null
+          $ffmpegExe = Get-ChildItem -Path ffmpeg-dist -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpegExe) { throw "ffmpeg.exe not found in the BtbN archive" }
+          Copy-Item -Path $ffmpegExe.FullName -Destination ffmpeg\ffmpeg.exe
+          $ffprobeExe = Get-ChildItem -Path ffmpeg-dist -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if ($ffprobeExe) { Copy-Item -Path $ffprobeExe.FullName -Destination ffmpeg\ffprobe.exe }
+          Get-ChildItem ffmpeg
+
+      - name: Build .exe with PyInstaller (ffmpeg bundled inside)
+        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --add-binary "ffmpeg/ffmpeg.exe;." src/desktop.py
+
+      - name: Zip the Windows build
+        shell: powershell
+        run: Compress-Archive -Path dist\SegoviaTubeMP3 -DestinationPath SegoviaTubeMP3-Windows.zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -32,6 +64,12 @@ jobs:
           name: SegoviaTubeMP3-Windows
           path: dist/SegoviaTubeMP3/
           if-no-files-found: error
+
+      - name: Attach Windows build to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SegoviaTubeMP3-Windows.zip
 
   macos:
     name: macOS (.app)
@@ -50,8 +88,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build .app with PyInstaller
-        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 src/desktop.py
+      - name: Download static ffmpeg (evermeet.cx, latest release)
+        run: |
+          mkdir -p ffmpeg
+          if curl -fL "https://evermeet.cx/ffmpeg/getrelease/zip" -o /tmp/ffmpeg-evermeet.zip; then
+            unzip -o /tmp/ffmpeg-evermeet.zip -d /tmp/ffmpeg-evermeet
+            cp /tmp/ffmpeg-evermeet/ffmpeg ffmpeg/ffmpeg
+          else
+            echo "evermeet.cx download failed; falling back to Homebrew ffmpeg"
+            brew install ffmpeg
+            cp "$(command -v ffmpeg)" ffmpeg/ffmpeg
+          fi
+          chmod +x ffmpeg/ffmpeg
+          ls -la ffmpeg/
+
+      - name: Build .app with PyInstaller (ffmpeg bundled inside)
+        run: pyinstaller --noconfirm --windowed --name SegoviaTubeMP3 --add-binary "ffmpeg/ffmpeg:." src/desktop.py
 
       - name: Zip the .app bundle
         run: |
@@ -64,6 +116,12 @@ jobs:
           name: SegoviaTubeMP3-macOS
           path: dist/SegoviaTubeMP3-macOS.zip
           if-no-files-found: error
+
+      - name: Attach macOS build to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/SegoviaTubeMP3-macOS.zip
 
   android:
     name: Android (APK)
@@ -93,6 +151,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Stage bundled ffmpeg for Android (only if present in repo)
+        if: hashFiles('assets/ffmpeg/ffmpeg') != ''
+        run: |
+          mkdir -p src/assets/ffmpeg
+          cp assets/ffmpeg/ffmpeg src/assets/ffmpeg/ffmpeg
+          chmod +x src/assets/ffmpeg/ffmpeg
+          ls -la src/assets/ffmpeg/
+
       - name: Build APK with Flet
         run: flet build apk -v
 
@@ -102,3 +168,9 @@ jobs:
           name: SegoviaTubeMP3-Android
           path: build/apk/*.apk
           if-no-files-found: error
+
+      - name: Attach Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/apk/*.apk
