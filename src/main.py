@@ -158,6 +158,9 @@ def main(page: ft.Page) -> None:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     _app_fn = getattr(ft, "app", None)
     if _app_fn is not None:
         _app_fn(target=main)
