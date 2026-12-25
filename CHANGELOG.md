@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.2] - 2026-12-25
+
+### Fixed
+- Windows/macOS: la app empaquetada creaba procesos sin fin y no abría ninguna ventana. Causa: Flet usa multiprocessing (spawn) para su servidor interno y al ejecutable de PyInstaller le faltaba `multiprocessing.freeze_support()`; cada proceso hijo volvía a ejecutar la app entera. Añadido al inicio de `desktop.py` (y de `main.py`).
+- Empaquetado: PyInstaller ahora usa `--collect-all flet` para incluir los datos y el servidor `fletd` que Flet trae dentro del paquete; sin eso la app empaquetada no encuentra sus piezas internas.
+
 ## [1.1.1] - 2026-12-25
 
 ### Fixed
