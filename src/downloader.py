@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -50,30 +51,137 @@ class DownloadResult:
     files: list[str] = field(default_factory=list)
     output_dir: str = ""
     playlist_count: Optional[int] = None
+    # False cuando no había ffmpeg (Android sin ffmpeg empaquetado) y el
+    # audio se guardó en su formato original (m4a/webm) sin convertir.
+    converted_to_mp3: bool = True
+    # Nota lista para mostrar en la UI cuando algo no fue lo estándar
+    # (p. ej. el aviso del formato original en Android).
+    format_note: str = ""
 
 
 # ---------------------------------------------------------------------------
 # Utilidades de entorno
 # ---------------------------------------------------------------------------
 
-def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
-    """Devuelve True si ffmpeg está accesible."""
-    candidate = ffmpeg_location or os.environ.get("FFMPEG_LOCATION") or "ffmpeg"
-    if Path(candidate).is_file():
+def is_android() -> bool:
+    """
+    Detección pragmática de Android.
+
+    Cubre los indicios que dejan los runtimes habituales de Python en
+    Android (Flet/Flutter, Kivy/python-for-android, Chaquopy…): variables
+    de entorno ANDROID_*, sys.platform == "android" y, en builds recientes
+    de CPython para Android, sys.getandroidapilevel().
+    """
+    if sys.platform == "android":
         return True
-    return shutil.which(candidate) is not None
+    if hasattr(sys, "getandroidapilevel"):
+        return True
+    for var in ("ANDROID_ARGUMENT", "ANDROID_PRIVATE", "ANDROID_APP_PATH",
+                "ANDROID_STORAGE", "KIVY_BUILD"):
+        if os.environ.get(var):
+            return True
+    return False
+
+
+# Nombres del binario según la plataforma (se buscan ambos por seguridad).
+_FFMPEG_NAMES = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
+
+
+def _ffmpeg_base_dirs() -> list[Path]:
+    """
+    Directorios base donde puede vivir un ffmpeg EMPAQUETADO con la app,
+    en orden de prioridad:
+
+    - sys._MEIPASS (PyInstaller desempaqueta ahí los --add-binary/--add-data)
+    - la carpeta del ejecutable (PyInstaller onedir / app de escritorio)
+    - la carpeta de este módulo y la raíz del proyecto (ejecución desde
+      el código fuente, p. ej. el APK de Flet, donde los assets del
+      proyecto quedan junto al código)
+    - la carpeta de trabajo actual
+    """
+    bases: list[Path] = []
+
+    def _add(p: Optional[Path]) -> None:
+        if p is not None and p not in bases:
+            bases.append(p)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        _add(Path(meipass))
+    if getattr(sys, "frozen", False) and sys.executable:
+        _add(Path(sys.executable).resolve().parent)
+    here = Path(__file__).resolve().parent
+    _add(here)
+    _add(here.parent)
+    _add(Path.cwd())
+    return bases
+
+
+def _find_bundled_ffmpeg() -> Optional[str]:
+    """
+    Busca un ffmpeg empaquetado junto a la app.
+
+    En cada directorio base se comprueba:
+      <base>/ffmpeg[.exe]
+      <base>/ffmpeg/ffmpeg[.exe]          (carpeta ffmpeg/ del proyecto)
+      <base>/assets/ffmpeg/ffmpeg[.exe]   (assets de la app, caso Flet)
+    """
+    for base in _ffmpeg_base_dirs():
+        candidates: list[Path] = []
+        for name in _FFMPEG_NAMES:
+            candidates.append(base / name)
+            candidates.append(base / "ffmpeg" / name)
+            candidates.append(base / "assets" / "ffmpeg" / name)
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def find_ffmpeg(ffmpeg_location: Optional[str] = None) -> Optional[str]:
+    """
+    Localiza ffmpeg siguiendo este orden:
+
+    1. La ruta explícita recibida (parámetro o variable FFMPEG_LOCATION).
+    2. Un ffmpeg empaquetado junto a la app (ver _find_bundled_ffmpeg).
+    3. `ffmpeg` en el PATH del sistema (shutil.which).
+
+    Devuelve la ruta/nombre utilizable, o None si no hay ninguno.
+    """
+    explicit = ffmpeg_location or os.environ.get("FFMPEG_LOCATION")
+    if explicit:
+        if Path(explicit).is_file():
+            return str(explicit)
+        found = shutil.which(explicit)
+        if found:
+            return found
+    bundled = _find_bundled_ffmpeg()
+    if bundled:
+        return bundled
+    return shutil.which("ffmpeg")
+
+
+def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
+    """Devuelve True si ffmpeg está accesible (empaquetado o en el PATH)."""
+    return find_ffmpeg(ffmpeg_location) is not None
 
 
 def ffmpeg_missing_message() -> str:
-    """Mensaje claro (no un crash) cuando falta ffmpeg."""
+    """Mensaje claro (no un crash) cuando falta ffmpeg en escritorio."""
     return (
         "No se ha encontrado ffmpeg, que es necesario para convertir el "
-        "audio a MP3. En Windows/macOS instala ffmpeg y reinicia la app. "
-        "En Android, la conversión a MP3 necesita un ffmpeg incluido en la "
-        "app; si esta versión no lo trae, la descarga se detiene aquí en "
-        "lugar de fallar. Instala una versión completa o usa la app de "
-        "escritorio."
+        "audio a MP3. Las versiones oficiales de SegoviaTubeMP3 para "
+        "Windows y macOS ya lo traen incluido; si ejecutas la app desde "
+        "el código fuente, instala ffmpeg en tu sistema y reinicia la app."
     )
+
+
+# Nota que se muestra cuando en Android no hay ffmpeg y se guarda el
+# audio en su formato original en vez de convertirlo a MP3.
+ANDROID_FALLBACK_NOTE = (
+    "Sin ffmpeg en el móvil: guardado en formato original (m4a/webm), "
+    "sin convertir a MP3."
+)
 
 
 def default_output_dir() -> Path:
@@ -127,12 +235,17 @@ def build_ydl_opts(
     download_playlist: bool = False,
     progress_hook: Optional[Callable[[dict], None]] = None,
     ffmpeg_location: Optional[str] = None,
+    convert_to_mp3: bool = True,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
 
-    - Extrae solo el mejor audio y lo convierte a MP3 con la calidad dada.
-    - Incrusta miniatura y metadatos en el MP3 resultante.
+    - Extrae solo el mejor audio y, si convert_to_mp3 es True, lo convierte
+      a MP3 con la calidad dada, incrustando miniatura y metadatos.
+    - Si convert_to_mp3 es False (respaldo de Android sin ffmpeg), guarda
+      el mejor audio en su formato original, sin postprocesado alguno.
+    - La ubicación de ffmpeg se resuelve con find_ffmpeg() (empaquetado
+      junto a la app o en el PATH) salvo que se pase explícitamente.
     - Si download_playlist es False, descarga solo el vídeo indicado
       aunque la URL pertenezca a una lista (noplaylist=True).
     """
@@ -145,8 +258,10 @@ def build_ydl_opts(
         "noplaylist": not download_playlist,
         "quiet": True,
         "no_warnings": True,
-        "writethumbnail": True,
-        "postprocessors": [
+    }
+    if convert_to_mp3:
+        opts["writethumbnail"] = True
+        opts["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
@@ -160,10 +275,10 @@ def build_ydl_opts(
                 "key": "EmbedThumbnail",
                 "already_have_thumbnail": False,
             },
-        ],
-    }
-    if ffmpeg_location:
-        opts["ffmpeg_location"] = ffmpeg_location
+        ]
+        resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
+        if resolved_ffmpeg:
+            opts["ffmpeg_location"] = resolved_ffmpeg
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
     return opts
@@ -171,6 +286,7 @@ def build_ydl_opts(
 
 def make_progress_hook(
     on_progress: Optional[ProgressCallback],
+    converting: bool = True,
 ) -> Callable[[dict], None]:
     """Adapta los eventos internos de yt-dlp al callback simple de la UI."""
 
@@ -187,7 +303,10 @@ def make_progress_hook(
                 percent = min(100.0, downloaded * 100.0 / float(total))
             on_progress("downloading", percent, f"Descargando {filename}…")
         elif status == "finished":
-            on_progress("processing", None, f"Convirtiendo a MP3: {filename}…")
+            if converting:
+                on_progress("processing", None, f"Convirtiendo a MP3: {filename}…")
+            else:
+                on_progress("processing", None, f"Guardando {filename}…")
         elif status == "error":
             on_progress("error", None, f"Error al descargar {filename}")
 
@@ -209,11 +328,15 @@ def download(
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
 
-    Lanza DownloadError con un mensaje comprensible si:
-    - la URL no parece válida,
-    - falta ffmpeg (caso típico en Android sin ffmpeg empaquetado),
-    - yt-dlp no está instalado,
-    - o yt-dlp no puede completar la descarga.
+    Si hay ffmpeg (empaquetado con la app o en el PATH), convierte a MP3.
+    Si NO hay ffmpeg:
+    - En Android: guarda el mejor audio en su formato original (m4a/webm)
+      y avisa con claridad en el resultado y en el callback de progreso;
+      no es un error ni un cierre.
+    - En escritorio: lanza DownloadError con un mensaje comprensible.
+
+    También lanza DownloadError si la URL no parece válida, si yt-dlp no
+    está instalado o si yt-dlp no puede completar la descarga.
     """
     clean_url = (url or "").strip()
     if not is_probably_url(clean_url):
@@ -221,8 +344,16 @@ def download(
             "Pega una URL válida de YouTube (debe empezar por https://)."
         )
 
-    if not is_ffmpeg_available(ffmpeg_location):
-        raise DownloadError(ffmpeg_missing_message())
+    resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
+    convert_to_mp3 = resolved_ffmpeg is not None
+    format_note = ""
+    if not convert_to_mp3:
+        if is_android():
+            format_note = ANDROID_FALLBACK_NOTE
+            if on_progress is not None:
+                on_progress("processing", None, format_note)
+        else:
+            raise DownloadError(ffmpeg_missing_message())
 
     try:
         import yt_dlp  # importación diferida a propósito
@@ -244,21 +375,27 @@ def download(
     titles: list[str] = []
 
     def _collect_hook(info: dict) -> None:
-        # Reenvía el progreso y, al terminar cada pieza, anota el MP3 final.
-        make_progress_hook(on_progress)(info)
+        # Reenvía el progreso y, al terminar cada pieza, anota el archivo
+        # final: el MP3 convertido, o el original si no hubo conversión.
+        make_progress_hook(on_progress, converting=convert_to_mp3)(info)
         if info.get("status") == "finished":
             filename = info.get("filename")
             if filename:
-                mp3_path = str(Path(filename).with_suffix(".mp3"))
-                if mp3_path not in collected_files:
-                    collected_files.append(mp3_path)
+                final_path = (
+                    str(Path(filename).with_suffix(".mp3"))
+                    if convert_to_mp3
+                    else str(filename)
+                )
+                if final_path not in collected_files:
+                    collected_files.append(final_path)
 
     opts = build_ydl_opts(
         output_dir=out_dir,
         quality=quality,
         download_playlist=download_playlist,
         progress_hook=_collect_hook,
-        ffmpeg_location=ffmpeg_location,
+        ffmpeg_location=resolved_ffmpeg,
+        convert_to_mp3=convert_to_mp3,
     )
 
     try:
@@ -280,16 +417,24 @@ def download(
     else:
         playlist_count = None
 
-    # Respaldo: si el hook no anotó archivos, busca MP3 recientes en la carpeta.
+    # Respaldo: si el hook no anotó archivos, busca audios en la carpeta.
     if not collected_files and out_dir.is_dir():
-        collected_files = [str(p) for p in sorted(out_dir.glob("*.mp3"))]
+        patterns = ["*.mp3"] if convert_to_mp3 else ["*.m4a", "*.webm", "*.opus", "*.mp3"]
+        for pattern in patterns:
+            collected_files.extend(str(p) for p in sorted(out_dir.glob(pattern)))
 
     if on_progress is not None:
-        on_progress("finished", 100.0, "Descarga completada.")
+        if convert_to_mp3:
+            on_progress("finished", 100.0, "Descarga completada.")
+        else:
+            # La UI debe dejar claro que NO es un MP3.
+            on_progress("finished", 100.0, format_note)
 
     return DownloadResult(
         title=titles[0] if titles else "",
         files=collected_files,
         output_dir=str(out_dir),
         playlist_count=playlist_count,
+        converted_to_mp3=convert_to_mp3,
+        format_note=format_note,
     )
