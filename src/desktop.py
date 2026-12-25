@@ -1,8 +1,8 @@
 """
 desktop.py — Punto de entrada de escritorio (Windows y macOS).
 
-Lo usa PyInstaller en GitHub Actions para generar SegoviaTubeMP3.exe
-(Windows) y SegoviaTubeMP3.app (macOS). Lanza la misma app Flet de
+Lo usa PyInstaller en GitHub Actions para generar TubeAudio.exe
+(Windows) y TubeAudio.app (macOS). Lanza la misma app Flet de
 main.py en modo escritorio; no duplica lógica ni interfaz.
 """
 
