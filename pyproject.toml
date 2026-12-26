@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tubeaudio"
-version = "1.4.0"
+version = "1.4.1"
 description = "TubeAudio — Descarga audio de YouTube en MP3 (solo contenido con derechos / Creative Commons). Segovia Softworks."
 readme = "README.md"
 requires-python = ">=3.10"
