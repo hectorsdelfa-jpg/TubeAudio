@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.1] - 2026-12-26
+
+### Fixed
+- macOS: el archivo de la Release nunca llegaba a colgarse. El .zip se creaba con `zip -r`, que sigue los enlaces simbólicos del paquete .app y duplica su contenido hasta pasar de 2 GiB, y GitHub rechaza los archivos de Release de más de 2 GiB («size must be less than 2147483648»). Ahora el .app se comprime con `ditto` (la herramienta propia de macOS), que conserva los enlaces y el tamaño real. La app no cambia: es el mismo código que la 1.4.0.
+
 ## [1.4.0] - 2026-12-25
 
 ### Added
