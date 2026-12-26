@@ -103,10 +103,16 @@ jobs:
       - name: Build macOS app with flet build
         run: flet build macos -v
 
+      # ditto y NO `zip -r`: zip sigue los enlaces simbólicos del .app y
+      # duplica su contenido hasta pasar de 2 GiB, y GitHub rechaza los
+      # archivos de Release de más de 2 GiB (la v1.4.0 de Mac compiló bien
+      # pero su .zip nunca pudo adjuntarse: "size must be less than
+      # 2147483648"). ditto es la herramienta de macOS para comprimir
+      # paquetes .app: conserva enlaces y estructura y da el tamaño real.
       - name: Zip the .app bundle
         run: |
           cd build/macos
-          zip -r ../../TubeAudio-macOS.zip *.app
+          ditto -c -k --sequesterRsrc --keepParent *.app ../../TubeAudio-macOS.zip
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
