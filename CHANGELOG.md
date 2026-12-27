@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.0] - 2026-12-27
+
+### Changed
+- Interfaz mucho más visual: pasos en tarjetas grandes con número e icono, campo de enlace enorme, botón «PEGAR EL ENLACE» que trae el enlace del portapapeles con un toque y botón de descarga más grande. Pensada para quien no sabe mucho de informática (petición de Héctor tras probarla su tío).
+- La calidad por defecto ahora es siempre la máxima (320 kbps), y la calidad se elige con tres tarjetas tocables con la máxima ya seleccionada.
+
+### Fixed
+- La carpeta elegida no se guardaba: al cerrar y reabrir la app volvía la de por defecto. Ahora la elección se guarda (en ~/.tubeaudio/settings.json) y se respeta en cada arranque.
+- La carpeta por defecto pasa a ser la carpeta de Música del sistema (antes Descargas/TubeAudio), y cambiarla ya no exige escribir la ruta: hay un botón «Cambiar carpeta» que abre el selector de carpetas del sistema.
+
 ## [1.4.1] - 2026-12-26
 
 ### Fixed
