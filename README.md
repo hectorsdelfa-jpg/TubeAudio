@@ -71,8 +71,9 @@ cada persona haga de esta herramienta.
 - Pegar la URL de un vídeo (o de una playlist) y descargar en MP3.
 - Selector de calidad: **128 / 192 / 320 kbps**.
 - Interruptor para descargar la **playlist completa** o solo el vídeo.
-- Carpeta de salida configurable (por defecto, `Descargas/TubeAudio`;
-  en Android, la carpeta pública `Download/TubeAudio`).
+- Carpeta de salida configurable con selector de carpetas (por defecto,
+  la carpeta de `Música` del sistema; en Android, `Music/TubeAudio`).
+  La carpeta elegida se guarda y se mantiene entre arranques.
 - Barra de progreso, estado en directo y registro de actividad en pantalla.
 - MP3 con **miniatura incrustada y metadatos** (título, etc.) vía ffmpeg.
 - Tema oscuro e interfaz en español.
