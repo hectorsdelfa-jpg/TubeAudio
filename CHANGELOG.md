@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.0] - 2026-12-27
+
+### Added
+- Auto-actualización desde GitHub Releases (módulo nuevo src/updater.py, solo biblioteca estándar): comprobación silenciosa al arrancar y botón «Buscar actualizaciones» en la cabecera. Si hay versión nueva, un diálogo ofrece «Actualizar ahora»: en Windows y macOS descarga el .zip de la Release y un script temporal sustituye la instalación y relanza la app (sin tocar ~/.tubeaudio); en Android abre la descarga del APK en el navegador. La versión vive en updater.VERSION y en pyproject.toml, y deben coincidir.
+
 ## [1.5.1] - 2026-12-27
 
 ### Fixed
