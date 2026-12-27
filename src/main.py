@@ -11,6 +11,16 @@ importaciones pesadas hechas DESPUÉS de pintar un primer texto, y todo
 el arranque va envuelto en try/except: si algo falla al inicio, el error
 se muestra COMO TEXTO en la pantalla en vez de dejar la app en negro o
 sin ventana (que es lo que pasaba en Android y en el .exe de Windows).
+
+v1.5.0 — Interfaz MUCHO más visual (la pidió Héctor porque a su tío le
+costaba saber dónde pegar el enlace y qué tocar):
+- Pasos en tarjetas grandes con número, icono y títulos enormes.
+- Botón PEGAR que trae el enlace del portapapeles con un solo toque.
+- Calidad como tres tarjetas tocables; por defecto, la MÁXIMA (320).
+- La carpeta se elige con el selector de carpetas del sistema (botón,
+  nada de escribir rutas) y la elección SE GUARDA entre arranques
+  (antes volvía siempre a la de por defecto: el fallo que vio su tío).
+- La carpeta por defecto ahora es la carpeta de Música del sistema.
 """
 
 from __future__ import annotations
@@ -27,6 +37,12 @@ LEGAL_FOOTER = (
     "tus propios vídeos, Creative Commons o dominio público. "
     "Segovia Softworks."
 )
+
+GREEN = "#16a34a"
+GREEN_DARK = "#15803d"
+CARD_BG = "#1f2937"
+CARD_BORDER = "#374151"
+SELECTED_BG = "#14532d"
 
 
 def _show_startup_error(page: ft.Page, exc: BaseException) -> None:
@@ -56,56 +72,52 @@ def _build_ui(page: ft.Page) -> None:
         QUALITIES,
         DEFAULT_QUALITY,
         DownloadError,
-        default_output_dir,
         download,
+        get_output_dir,
         open_output_folder,
+        save_output_dir,
     )
 
     page.title = APP_NAME
     page.theme_mode = ft.ThemeMode.DARK
-    page.padding = 20
+    page.padding = 16
     page.scroll = ft.ScrollMode.AUTO
 
-    quality_labels = {
-        "128": "Normal (128) · ocupa poco",
-        "192": "Buena (192) · recomendada",
-        "320": "Máxima (320) · lo mejor",
+    # Estado de la pantalla: calidad (por defecto la máxima) y carpeta
+    # (la guardada por el usuario la última vez, o la de Música).
+    state = {
+        "quality": DEFAULT_QUALITY,
+        "folder": get_output_dir(),
     }
 
+    # ------------------------------------------------------------------
+    # Controles principales
+    # ------------------------------------------------------------------
     url_field = ft.TextField(
-        label="Enlace de YouTube",
-        hint_text="Pega aquí el enlace (botón derecho → Pegar)",
+        hint_text="Toca aquí y pega el enlace de YouTube",
+        prefix_icon=ft.Icons.LINK,
+        text_size=17,
         expand=True,
     )
 
-    quality_dropdown = ft.Dropdown(
-        label="Calidad del MP3",
-        value=DEFAULT_QUALITY,
-        options=[
-            ft.dropdown.Option(q, quality_labels.get(q, f"{q} kbps"))
-            for q in QUALITIES
-        ],
-        expand=True,
+    playlist_switch = ft.Switch(value=False)
+
+    folder_path_text = ft.Text(
+        str(state["folder"]), size=13, selectable=True,
     )
 
-    playlist_switch = ft.Switch(label="Descargar la lista entera", value=False)
-
-    folder_field = ft.TextField(
-        label="Carpeta donde se guarda la música",
-        value=str(default_output_dir()),
-        expand=True,
+    progress_bar = ft.ProgressBar(value=0, visible=False, height=10)
+    status_text = ft.Text(
+        "Listo: pega un enlace arriba y pulsa el botón verde de abajo.",
+        size=16,
     )
-
-    progress_bar = ft.ProgressBar(value=0, visible=False)
-    status_text = ft.Text("Listo. Pega un enlace y pulsa el botón verde.",
-                          size=15)
-    log_list = ft.ListView(expand=True, spacing=4, auto_scroll=True, height=180)
+    log_list = ft.ListView(expand=True, spacing=4, auto_scroll=True, height=160)
 
     def log(message: str) -> None:
         log_list.controls.append(ft.Text(message, size=12))
         page.update()
 
-    def on_progress(state: str, percent, text: str) -> None:
+    def on_progress(state_: str, percent, text: str) -> None:
         # Este callback llega desde el hilo de descarga: solo actualiza la UI.
         if percent is not None:
             progress_bar.value = percent / 100.0
@@ -115,32 +127,170 @@ def _build_ui(page: ft.Page) -> None:
         log(text)
         page.update()
 
-    download_button = ft.ElevatedButton(
-        content=ft.Text("DESCARGAR MP3", size=18, weight=ft.FontWeight.BOLD),
-        height=54,
-        expand=True,
+    # ------------------------------------------------------------------
+    # Pegar el enlace desde el portapapeles (un solo toque)
+    # ------------------------------------------------------------------
+    def run_paste(_event) -> None:
+        try:
+            text = page.get_clipboard()
+        except Exception:
+            text = None
+        if text and text.strip():
+            url_field.value = text.strip()
+            status_text.value = (
+                "✅ Enlace pegado. Ahora pulsa el botón verde «DESCARGAR MP3»."
+            )
+        else:
+            status_text.value = (
+                "No hay ningún enlace copiado. Ve a YouTube, dale a "
+                "Compartir → Copiar enlace, vuelve aquí y pulsa PEGAR."
+            )
+        page.update()
+
+    paste_button = ft.ElevatedButton(
+        content=ft.Row(
+            [
+                ft.Icon(ft.Icons.CONTENT_PASTE, size=22),
+                ft.Text("PEGAR EL ENLACE", size=16,
+                        weight=ft.FontWeight.BOLD),
+            ],
+            tight=True,
+        ),
+        height=50,
+        on_click=run_paste,
     )
-    open_folder_button = ft.ElevatedButton("Abrir la carpeta de la música")
+
+    # ------------------------------------------------------------------
+    # Calidad: tres tarjetas tocables, la máxima ya elegida
+    # ------------------------------------------------------------------
+    quality_info = {
+        "320": ("MÁXIMA · 320", "La mejor calidad"),
+        "192": ("BUENA · 192", "Se oye bien y ocupa menos"),
+        "128": ("NORMAL · 128", "Ocupa muy poco"),
+    }
+    quality_cards: dict[str, ft.Container] = {}
+
+    def refresh_quality_cards() -> None:
+        for q, card in quality_cards.items():
+            selected = q == state["quality"]
+            card.bgcolor = SELECTED_BG if selected else CARD_BG
+            card.border = ft.border.all(3 if selected else 1,
+                                        GREEN if selected else CARD_BORDER)
+
+    def make_quality_card(q: str) -> ft.Container:
+        title, sub = quality_info[q]
+        card = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Text(title, size=16, weight=ft.FontWeight.BOLD),
+                    ft.Text(sub, size=12),
+                ],
+                spacing=2,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=10,
+            border_radius=12,
+            expand=True,
+            on_click=lambda _e, qq=q: pick_quality(qq),
+        )
+        quality_cards[q] = card
+        return card
+
+    def pick_quality(q: str) -> None:
+        state["quality"] = q
+        refresh_quality_cards()
+        page.update()
+
+    quality_row = ft.Row(
+        [make_quality_card(q) for q in QUALITIES],
+        spacing=8,
+    )
+    refresh_quality_cards()
+
+    # ------------------------------------------------------------------
+    # Carpeta: selector del sistema (botón) y elección persistente
+    # ------------------------------------------------------------------
+    def on_folder_picked(event: ft.FilePickerResultEvent) -> None:
+        if event.path:
+            state["folder"] = Path(event.path)
+            save_output_dir(state["folder"])
+            folder_path_text.value = str(state["folder"])
+            status_text.value = (
+                "✅ Carpeta guardada: a partir de ahora la música irá "
+                "ahí, también cuando vuelvas a abrir la app."
+            )
+            page.update()
+
+    folder_picker = ft.FilePicker(on_result=on_folder_picked)
+    page.overlay.append(folder_picker)
+
+    def run_pick_folder(_event) -> None:
+        try:
+            folder_picker.get_directory_path(
+                dialog_title="Elige dónde guardar la música",
+            )
+        except Exception:
+            status_text.value = (
+                "No se pudo abrir el selector de carpetas en este "
+                "aparato; se sigue usando la carpeta de ahora."
+            )
+            page.update()
+
+    pick_folder_button = ft.ElevatedButton(
+        content=ft.Row(
+            [ft.Icon(ft.Icons.FOLDER_OPEN, size=20),
+             ft.Text("Cambiar carpeta", size=15)],
+            tight=True,
+        ),
+        height=46,
+        on_click=run_pick_folder,
+    )
 
     def run_open_folder(_event) -> None:
-        folder_text = (folder_field.value or "").strip()
-        target = Path(folder_text) if folder_text else default_output_dir()
+        target = Path(state["folder"])
         if open_output_folder(target):
             status_text.value = f"Carpeta abierta: {target}"
         else:
             # En el móvil no se puede abrir el explorador desde la app:
             # se enseña la ruta, que es lo que la persona necesita.
-            status_text.value = (
-                f"Tus canciones se guardan en: {target}"
-            )
+            status_text.value = f"Tus canciones se guardan en: {target}"
         page.update()
 
-    open_folder_button.on_click = run_open_folder
+    open_folder_button = ft.ElevatedButton(
+        content=ft.Row(
+            [ft.Icon(ft.Icons.FOLDER, size=20),
+             ft.Text("Abrir carpeta", size=15)],
+            tight=True,
+        ),
+        height=46,
+        on_click=run_open_folder,
+    )
+
+    # ------------------------------------------------------------------
+    # Descargar
+    # ------------------------------------------------------------------
+    download_button = ft.ElevatedButton(
+        content=ft.Row(
+            [
+                ft.Icon(ft.Icons.DOWNLOAD, size=26),
+                ft.Text("DESCARGAR MP3", size=20,
+                        weight=ft.FontWeight.BOLD),
+            ],
+            tight=True,
+            alignment=ft.MainAxisAlignment.CENTER,
+        ),
+        height=64,
+        expand=True,
+        style=ft.ButtonStyle(
+            bgcolor=GREEN,
+            color="#ffffff",
+            shape=ft.RoundedRectangleBorder(radius=14),
+        ),
+    )
 
     def run_download(_event) -> None:
         url = (url_field.value or "").strip()
-        folder_text = (folder_field.value or "").strip()
-        output_dir = Path(folder_text) if folder_text else default_output_dir()
+        output_dir = Path(state["folder"])
 
         download_button.disabled = True
         progress_bar.visible = True
@@ -153,7 +303,7 @@ def _build_ui(page: ft.Page) -> None:
                 result = download(
                     url=url,
                     output_dir=output_dir,
-                    quality=quality_dropdown.value or DEFAULT_QUALITY,
+                    quality=state["quality"],
                     download_playlist=bool(playlist_switch.value),
                     on_progress=on_progress,
                 )
@@ -187,39 +337,96 @@ def _build_ui(page: ft.Page) -> None:
 
     download_button.on_click = run_download
 
-    def step_title(text: str) -> ft.Text:
-        return ft.Text(text, size=16, weight=ft.FontWeight.BOLD)
+    # ------------------------------------------------------------------
+    # Construcción visual: tarjetas de pasos grandes y claras
+    # ------------------------------------------------------------------
+    def step_card(number: int, icon, title: str, controls: list) -> ft.Container:
+        badge = ft.Container(
+            content=ft.Text(str(number), size=20,
+                            weight=ft.FontWeight.BOLD, color="#ffffff"),
+            width=40,
+            height=40,
+            border_radius=20,
+            bgcolor=GREEN,
+            alignment=ft.alignment.center,
+        )
+        header = ft.Row(
+            [
+                badge,
+                ft.Icon(icon, size=28),
+                ft.Text(title, size=19, weight=ft.FontWeight.BOLD,
+                        expand=True),
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+        return ft.Container(
+            content=ft.Column([header, *controls], spacing=10),
+            bgcolor=CARD_BG,
+            border=ft.border.all(1, CARD_BORDER),
+            border_radius=14,
+            padding=14,
+        )
 
     def hint(text: str) -> ft.Text:
         return ft.Text(text, size=12, italic=True)
 
     page.clean()
     page.add(
-        ft.Text(APP_NAME, size=28, weight=ft.FontWeight.BOLD),
-        ft.Text("Descarga canciones de YouTube en MP3, sin complicaciones.",
-                size=14),
-        ft.Divider(),
-        step_title("1 · Pega el enlace de YouTube"),
-        ft.Row([url_field]),
-        hint("Vale cualquier enlace: un vídeo, un Short o uno con cosas "
-             "raras pegadas. Si trae una lista y solo quieres la canción, "
-             "la app lo limpia sola."),
-        step_title("2 · Elige la calidad"),
-        ft.Row([quality_dropdown]),
-        ft.Row([
-            playlist_switch,
-            ft.Text("Solo si el enlace es de una lista y la quieres entera",
-                    size=12),
-        ]),
-        step_title("3 · Pulsa el botón"),
-        ft.Row([download_button]),
-        progress_bar,
-        status_text,
-        ft.Divider(),
-        step_title("Dónde va la música"),
-        ft.Row([folder_field]),
-        ft.Row([open_folder_button]),
-        ft.Divider(),
+        ft.Row(
+            [
+                ft.Icon(ft.Icons.MUSIC_NOTE, size=42, color=GREEN),
+                ft.Column(
+                    [
+                        ft.Text(APP_NAME, size=30,
+                                weight=ft.FontWeight.BOLD),
+                        ft.Text("Descarga canciones de YouTube en MP3.",
+                                size=14),
+                    ],
+                    spacing=0,
+                ),
+            ],
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        step_card(
+            1, ft.Icons.LINK, "Pega el enlace de YouTube",
+            [
+                ft.Row([url_field]),
+                ft.Row([paste_button]),
+                hint("En YouTube: botón Compartir → Copiar enlace. "
+                     "Después vuelve aquí y pulsa PEGAR EL ENLACE."),
+                ft.Row([
+                    playlist_switch,
+                    ft.Text("Descargar la lista entera (solo si el "
+                            "enlace es de una lista y la quieres toda)",
+                            size=12, expand=True),
+                ]),
+            ],
+        ),
+        step_card(
+            2, ft.Icons.HIGH_QUALITY, "Elige la calidad",
+            [
+                quality_row,
+                hint("Ya viene puesta la máxima. No hace falta tocar "
+                     "nada si quieres lo mejor."),
+            ],
+        ),
+        step_card(
+            3, ft.Icons.DOWNLOAD, "Pulsa el botón verde",
+            [
+                ft.Row([download_button]),
+                progress_bar,
+                status_text,
+            ],
+        ),
+        step_card(
+            4, ft.Icons.FOLDER, "Dónde va la música",
+            [
+                folder_path_text,
+                ft.Row([pick_folder_button, open_folder_button]),
+                hint("Si cambias la carpeta, se queda guardada para "
+                     "siempre, aunque cierres la app."),
+            ],
+        ),
         ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
         log_list,
         ft.Divider(),
