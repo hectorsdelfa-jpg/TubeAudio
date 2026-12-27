@@ -165,7 +165,7 @@ jobs:
       # del APK (la app ni lo importa fuera de Windows).
       - name: Exclude USB formatter from Android build
         run: rm -f src/usb_formatter.py
-        - name: Build APK with Flet
+      - name: Build APK with Flet
         run: flet build apk -v
 
       - name: Upload Android artifact
