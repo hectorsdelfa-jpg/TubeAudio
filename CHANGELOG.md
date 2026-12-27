@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.5.1] - 2026-12-27
+
+### Fixed
+- La build de macOS no llegaba nunca a fabricarse: desde noviembre de 2026 el pool de máquinas macOS arm64 de GitHub está saturado y cancela los trabajos sin asignarles máquina (pasó en la v1.4.0, la v1.4.1 y dos veces en la v1.5.0, cuya release quedó sin archivo de Mac). La build de Mac pasa al pool Intel (macos-15-intel), que asigna máquina en segundos; la .app resultante funciona en todos los Mac (en Apple Silicon, vía Rosetta 2). Además, un workflow nuevo (retry-starved) relanza solo los trabajos a los que GitHub no dio máquina, hasta 5 intentos, para que esto se arregle solo en el futuro.
+
 ## [1.5.0] - 2026-12-27
 
 ### Changed
