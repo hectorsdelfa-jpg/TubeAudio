@@ -79,7 +79,12 @@ jobs:
 
   macos:
     name: macOS (.app)
-    runs-on: macos-latest
+    # macos-15-intel (Intel) y NO macos-latest (arm64): desde noviembre
+    # de 2026 el pool arm64 de GitHub esta saturado y cancela los
+    # trabajos sin asignarles maquina. El pool Intel asigna en segundos
+    # y la .app Intel funciona en todos los Mac (Apple Silicon usa
+    # Rosetta 2).
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
