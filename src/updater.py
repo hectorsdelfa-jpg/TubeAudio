@@ -162,6 +162,26 @@ def _current_app_bundle() -> Path | None:
     return None
 
 
+def can_self_update() -> bool:
+    """
+    True solo si la app empaquetada puede sustituirse a sí misma:
+    Windows con TubeAudio.exe presente, o macOS dentro de un .app.
+    En modo desarrollo y en Android, False (toca avisar y que el
+    usuario abra la descarga).
+    """
+    key = platform_key()
+    if key == "windows":
+        install_dir = Path(os.path.dirname(os.path.abspath(sys.executable)))
+        exe_name = Path(sys.executable).name.lower()
+        return (
+            not exe_name.startswith("python")
+            and (install_dir / "TubeAudio.exe").is_file()
+        )
+    if key == "macos":
+        return _current_app_bundle() is not None
+    return False
+
+
 def _windows_bat(staging_root: Path, install_dir: Path, work_dir: Path) -> str:
     exe = install_dir / "TubeAudio.exe"
     return "\r\n".join([
@@ -213,15 +233,12 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
     if not url:
         raise UpdateError("La actualización no trae enlace de descarga.")
 
+    if not can_self_update():
+        return str(asset_info.get("html_url") or "") or None
     if key == "windows":
         install_dir = Path(os.path.dirname(os.path.abspath(sys.executable)))
-        exe_name = Path(sys.executable).name.lower()
-        if exe_name.startswith("python") or not (install_dir / "TubeAudio.exe").is_file():
-            return str(asset_info.get("html_url") or "") or None
     else:
         current_app = _current_app_bundle()
-        if current_app is None:
-            return str(asset_info.get("html_url") or "") or None
 
     work_dir = Path(tempfile.mkdtemp(prefix="tubeaudio-update-"))
     try:
