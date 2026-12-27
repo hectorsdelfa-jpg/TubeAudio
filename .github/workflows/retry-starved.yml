@@ -1,0 +1,41 @@
+# Red de seguridad (v1.5.1): si GitHub cancela un trabajo SIN asignarle
+# maquina (falta de capacidad de sus runners, tipico en macOS desde
+# noviembre de 2026), este workflow relanza SOLO los trabajos fallidos
+# del run, hasta 5 intentos. Si el fallo fue de verdad (error de
+# compilacion, pasos ejecutados), NO toca nada.
+#
+# La firma de "nunca tuvo maquina": trabajo cancelado o fallido con
+# CERO pasos ejecutados y sin runner asignado (runner_id 0 o nulo).
+
+name: Retry starved jobs
+
+on:
+  workflow_run:
+    workflows: ["Build TubeAudio"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    name: Re-run jobs that never got a runner
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run failed jobs if any never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          jobs_json="$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+          starved="$(echo "$jobs_json" | jq '[.jobs[] | select((.conclusion == "cancelled" or .conclusion == "failure") and ((.steps | length) == 0) and (.runner_id == null or .runner_id == 0))] | length')"
+          echo "Jobs that never got a runner: $starved"
+          if [ "$starved" -gt 0 ]; then
+            echo "Re-running failed jobs of run $RUN_ID..."
+            gh run rerun "$RUN_ID" --failed --repo "${{ github.repository }}"
+          else
+            echo "No starved jobs: the failure was real, not touching anything."
+          fi
