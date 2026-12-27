@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 REPO = "hectorsdelfa-jpg/TubeAudio"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
