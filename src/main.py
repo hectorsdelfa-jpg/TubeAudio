@@ -539,12 +539,21 @@ def _build_ui(page: ft.Page) -> None:
 
     # ------------------------------------------------------------------
     # Pestaña «Formatear USB» (v1.6.1, solo Windows)
+    # El módulo solo se importa en Windows: en Android ni siquiera se
+    # carga (y el workflow lo excluye del APK), porque formatear USB
+    # es una función exclusiva de PC.
     # ------------------------------------------------------------------
-    from usb_formatter import (
-        format_usb,
-        is_supported as usb_supported,
-        list_removable_drives,
-    )
+    import platform as _platform
+
+    _usb_is_windows = _platform.system() == "Windows"
+    if _usb_is_windows:
+        from usb_formatter import format_usb, list_removable_drives
+    else:
+        format_usb = None
+        list_removable_drives = None
+
+    def usb_supported() -> bool:
+        return _usb_is_windows
 
     usb_drives: dict = {"by_letter": {}}
     usb_status = ft.Text("")
