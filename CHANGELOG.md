@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.1] - 2026-12-27
+
+### Added
+- Segunda pestaña «Formatear USB» (solo Windows): lista únicamente memorias USB extraíbles (los discos de sistema y C: quedan excluidos siempre, con doble comprobación antes de formatear), permite elegir nombre y formato (FAT32/exFAT/NTFS, con paso automático a exFAT en USB de más de 32 GB), pide confirmación clara enseñando todo lo que se va a borrar y formatea con Format-Volume de PowerShell en segundo plano. En macOS y Android la pestaña muestra un aviso de que la función es solo para PC Windows. La app pasa a navegación por pestañas (ft.Tabs): «Música» y «Formatear USB», con la cabecera y el botón de actualizaciones siempre visibles.
+
 ## [1.6.0] - 2026-12-27
 
 ### Added
