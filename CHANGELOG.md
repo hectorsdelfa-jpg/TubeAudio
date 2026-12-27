@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.2] - 2026-12-27
+
+### Fixed
+- Android: el módulo de formatear USB queda fuera del APK (la app solo lo importa en Windows y el workflow lo excluye antes de compilar el APK), porque es una función exclusiva de PC. Sin cambios funcionales en escritorio respecto a la 1.6.1. (La 1.6.1 se quedó sin APK porque Maven Central devolvió 429 «Too Many Requests» al descargar las herramientas de Kotlin de Gradle; fallo externo y temporal, ajeno al código.)
+
 ## [1.6.1] - 2026-12-27
 
 ### Added
