@@ -538,6 +538,166 @@ def _build_ui(page: ft.Page) -> None:
     )
 
     # ------------------------------------------------------------------
+    # Pestaña «Formatear USB» (v1.6.1, solo Windows)
+    # ------------------------------------------------------------------
+    from usb_formatter import (
+        format_usb,
+        is_supported as usb_supported,
+        list_removable_drives,
+    )
+
+    usb_drives: dict = {"by_letter": {}}
+    usb_status = ft.Text("")
+    usb_name_field = ft.TextField(
+        label="Nombre para el USB",
+        value="USB",
+        hint_text="Ej.: MUSICA COCHE",
+    )
+    usb_fs_dropdown = ft.Dropdown(
+        label="Formato",
+        value="FAT32",
+        options=[
+            ft.dropdown.Option(
+                key="FAT32",
+                text="FAT32 — compatible con todo (radio del coche, TV…)"),
+            ft.dropdown.Option(
+                key="exFAT",
+                text="exFAT — para archivos de más de 4 GB"),
+            ft.dropdown.Option(
+                key="NTFS", text="NTFS — solo Windows"),
+        ],
+    )
+    usb_dropdown = ft.Dropdown(label="USB conectado", expand=True)
+    usb_refresh_button = ft.IconButton(
+        icon=ft.Icons.REFRESH,
+        tooltip="Buscar USB de nuevo",
+    )
+    usb_progress = ft.ProgressBar(value=None, visible=False)
+    usb_format_button = ft.ElevatedButton(
+        "Formatear USB",
+        icon=ft.Icons.USB,
+        height=56,
+        disabled=True,
+        style=ft.ButtonStyle(bgcolor=ft.Colors.RED_400,
+                             color=ft.Colors.WHITE),
+    )
+
+    usb_confirm_text = ft.Text("")
+    usb_cancel_button = ft.TextButton("Cancelar")
+    usb_yes_button = ft.ElevatedButton(
+        "Sí, borrar y formatear",
+        style=ft.ButtonStyle(bgcolor=ft.Colors.RED_400,
+                             color=ft.Colors.WHITE),
+    )
+    usb_confirm_dialog = ft.AlertDialog(
+        title=ft.Text("Se borrará TODO el USB"),
+        content=usb_confirm_text,
+        actions=[usb_cancel_button, usb_yes_button],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+
+    def open_usb_dialog() -> None:
+        try:
+            page.open(usb_confirm_dialog)
+        except Exception:
+            page.dialog = usb_confirm_dialog
+            usb_confirm_dialog.open = True
+            page.update()
+
+    def close_usb_dialog() -> None:
+        try:
+            page.close(usb_confirm_dialog)
+        except Exception:
+            usb_confirm_dialog.open = False
+            page.update()
+
+    usb_cancel_button.on_click = lambda _e: close_usb_dialog()
+
+    def refresh_usb_list() -> None:
+        def worker() -> None:
+            drives = list_removable_drives()
+            usb_drives["by_letter"] = {d["letter"]: d for d in drives}
+            previous = usb_dropdown.value
+            usb_dropdown.options = [
+                ft.dropdown.Option(
+                    key=d["letter"],
+                    text=(f"{d['letter']}: — {d['label']} "
+                          f"({d['size_gb']} GB, {d['filesystem']})"),
+                )
+                for d in drives
+            ]
+            if previous in usb_drives["by_letter"]:
+                usb_dropdown.value = previous
+            elif drives:
+                usb_dropdown.value = drives[0]["letter"]
+            else:
+                usb_dropdown.value = None
+            usb_format_button.disabled = usb_dropdown.value is None
+            if not drives:
+                usb_status.value = (
+                    "No se ha detectado ningún USB. Conecta uno y "
+                    "pulsa el botón de actualizar."
+                )
+            elif usb_status.value.startswith("No se ha detectado"):
+                usb_status.value = ""
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    usb_refresh_button.on_click = lambda _e: refresh_usb_list()
+
+    def on_usb_selection(_event) -> None:
+        usb_format_button.disabled = usb_dropdown.value is None
+        page.update()
+
+    usb_dropdown.on_change = on_usb_selection
+
+    def ask_format_confirmation(_event) -> None:
+        drive = usb_drives["by_letter"].get(usb_dropdown.value or "")
+        if not drive:
+            usb_status.value = "Elige primero un USB de la lista."
+            page.update()
+            return
+        usb_confirm_text.value = (
+            f"Se borrará TODO lo que hay en {drive['letter']}: "
+            f"({drive['label']}, {drive['size_gb']} GB).\n\n"
+            "Esto no se puede deshacer. ¿Continuar?"
+        )
+        open_usb_dialog()
+        page.update()
+
+    usb_format_button.on_click = ask_format_confirmation
+
+    def run_format_confirmed(_event) -> None:
+        close_usb_dialog()
+        drive = usb_drives["by_letter"].get(usb_dropdown.value or "")
+        if not drive:
+            return
+        letter = drive["letter"]
+        usb_format_button.disabled = True
+        usb_refresh_button.disabled = True
+        usb_progress.visible = True
+        usb_status.value = "Formateando el USB… no lo desconectes."
+        page.update()
+
+        def worker() -> None:
+            ok, message = format_usb(
+                letter,
+                usb_name_field.value or "USB",
+                usb_fs_dropdown.value or "FAT32",
+            )
+            usb_progress.visible = False
+            usb_refresh_button.disabled = False
+            usb_format_button.disabled = False
+            usb_status.value = ("✅ " if ok else "⚠️ ") + message
+            page.update()
+            refresh_usb_list()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    usb_yes_button.on_click = run_format_confirmed
+
+    # ------------------------------------------------------------------
     # Construcción visual: tarjetas de pasos grandes y claras
     # ------------------------------------------------------------------
     def step_card(number: int, icon, title: str, controls: list) -> ft.Container:
@@ -570,7 +730,97 @@ def _build_ui(page: ft.Page) -> None:
     def hint(text: str) -> ft.Text:
         return ft.Text(text, size=12, italic=True)
 
+    if usb_supported():
+        usb_content = ft.Column(
+            [
+                ft.Text("Formatear una memoria USB", size=19,
+                        weight=ft.FontWeight.BOLD),
+                hint("Borra TODO lo que hay en el USB y lo deja como "
+                     "nuevo. Solo aparecen memorias USB: el disco del "
+                     "PC nunca sale en la lista."),
+                ft.Row([usb_dropdown, usb_refresh_button]),
+                usb_name_field,
+                usb_fs_dropdown,
+                ft.Row([usb_format_button]),
+                usb_progress,
+                usb_status,
+            ],
+            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+    else:
+        usb_content = ft.Column(
+            [
+                ft.Text("Formatear una memoria USB", size=19,
+                        weight=ft.FontWeight.BOLD),
+                ft.Text("Esta función es solo para PC con Windows. "
+                        "En este dispositivo no está disponible, pero "
+                        "puedes seguir descargando música en la "
+                        "pestaña «Música»."),
+            ],
+            spacing=12,
+        )
+
+    music_content = ft.Column(
+        [
+            step_card(
+                1, ft.Icons.LINK, "Pega el enlace de YouTube",
+                [
+                    ft.Row([url_field]),
+                    ft.Row([paste_button]),
+                    hint("En YouTube: botón Compartir → Copiar enlace. "
+                         "Después vuelve aquí y pulsa PEGAR EL ENLACE."),
+                    ft.Row([
+                        playlist_switch,
+                        ft.Text("Descargar la lista entera (solo si el "
+                                "enlace es de una lista y la quieres "
+                                "toda)", size=12, expand=True),
+                    ]),
+                ],
+            ),
+            step_card(
+                2, ft.Icons.HIGH_QUALITY, "Elige la calidad",
+                [
+                    quality_row,
+                    hint("Ya viene puesta la máxima. No hace falta "
+                         "tocar nada si quieres lo mejor."),
+                ],
+            ),
+            step_card(
+                3, ft.Icons.DOWNLOAD, "Pulsa el botón verde",
+                [
+                    ft.Row([download_button]),
+                    progress_bar,
+                    status_text,
+                ],
+            ),
+            step_card(
+                4, ft.Icons.FOLDER, "Dónde va la música",
+                [
+                    folder_path_text,
+                    ft.Row([pick_folder_button, open_folder_button]),
+                    hint("Si cambias la carpeta, se queda guardada "
+                         "para siempre, aunque cierres la app."),
+                    ft.Row([auto_update_switch]),
+                    hint("Con las actualizaciones automáticas "
+                         "activadas, cuando salga una versión nueva "
+                         "la app se actualiza y se reinicia sola, sin "
+                         "que tengas que hacer nada."),
+                ],
+            ),
+            ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
+            log_list,
+            ft.Divider(),
+            ft.Text(LEGAL_FOOTER, size=11, italic=True),
+        ],
+        spacing=14,
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
+
     page.clean()
+    page.scroll = None
     page.add(
         ft.Row(
             [
@@ -589,59 +839,22 @@ def _build_ui(page: ft.Page) -> None:
             ],
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
-        step_card(
-            1, ft.Icons.LINK, "Pega el enlace de YouTube",
-            [
-                ft.Row([url_field]),
-                ft.Row([paste_button]),
-                hint("En YouTube: botón Compartir → Copiar enlace. "
-                     "Después vuelve aquí y pulsa PEGAR EL ENLACE."),
-                ft.Row([
-                    playlist_switch,
-                    ft.Text("Descargar la lista entera (solo si el "
-                            "enlace es de una lista y la quieres toda)",
-                            size=12, expand=True),
-                ]),
+        ft.Tabs(
+            selected_index=0,
+            expand=True,
+            tabs=[
+                ft.Tab(text="Música", icon=ft.Icons.MUSIC_NOTE,
+                       content=music_content),
+                ft.Tab(text="Formatear USB", icon=ft.Icons.USB,
+                       content=usb_content),
             ],
         ),
-        step_card(
-            2, ft.Icons.HIGH_QUALITY, "Elige la calidad",
-            [
-                quality_row,
-                hint("Ya viene puesta la máxima. No hace falta tocar "
-                     "nada si quieres lo mejor."),
-            ],
-        ),
-        step_card(
-            3, ft.Icons.DOWNLOAD, "Pulsa el botón verde",
-            [
-                ft.Row([download_button]),
-                progress_bar,
-                status_text,
-            ],
-        ),
-        step_card(
-            4, ft.Icons.FOLDER, "Dónde va la música",
-            [
-                folder_path_text,
-                ft.Row([pick_folder_button, open_folder_button]),
-                hint("Si cambias la carpeta, se queda guardada para "
-                     "siempre, aunque cierres la app."),
-                ft.Row([auto_update_switch]),
-                hint("Con las actualizaciones automáticas activadas, "
-                     "cuando salga una versión nueva la app se "
-                     "actualiza y se reinicia sola, sin que tengas "
-                     "que hacer nada."),
-            ],
-        ),
-        ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
-        log_list,
-        ft.Divider(),
-        ft.Text(LEGAL_FOOTER, size=11, italic=True),
     )
 
     # Comprobación silenciosa de actualizaciones al arrancar.
     run_update_check(manual=False)
+    if usb_supported():
+        refresh_usb_list()
 
 
 def main(page: ft.Page) -> None:
