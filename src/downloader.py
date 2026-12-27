@@ -415,34 +415,63 @@ def default_output_dir() -> Path:
 _SETTINGS_PATH = Path.home() / ".tubeaudio" / "settings.json"
 
 
-def load_saved_output_dir() -> Optional[Path]:
-    """Carpeta guardada por el usuario, o None si nunca eligió una."""
+def _load_settings() -> dict:
+    """Todo el settings.json como dict ({} si no existe o está roto)."""
     try:
         import json
 
         data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
-        value = data.get("output_dir") if isinstance(data, dict) else None
-        if isinstance(value, str) and value.strip():
-            return Path(value.strip()).expanduser()
+        return data if isinstance(data, dict) else {}
     except Exception:
-        pass
-    return None
+        return {}
 
 
-def save_output_dir(folder) -> None:
-    """Guarda la carpeta elegida para los próximos arranques."""
+def _save_settings(data: dict) -> None:
     try:
         import json
 
         _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         _SETTINGS_PATH.write_text(
-            json.dumps({"output_dir": str(folder)}, ensure_ascii=False),
-            encoding="utf-8",
+            json.dumps(data, ensure_ascii=False), encoding="utf-8"
         )
     except Exception:
-        # Si no se puede guardar, la app sigue funcionando con la
-        # carpeta actual durante esta sesión.
+        # Si no se puede guardar, la app sigue funcionando con los
+        # valores actuales durante esta sesión.
         pass
+
+
+def load_saved_output_dir() -> Optional[Path]:
+    """Carpeta guardada por el usuario, o None si nunca eligió una."""
+    value = _load_settings().get("output_dir")
+    if isinstance(value, str) and value.strip():
+        return Path(value.strip()).expanduser()
+    return None
+
+
+def save_output_dir(folder) -> None:
+    """Guarda la carpeta elegida para los próximos arranques."""
+    data = _load_settings()
+    data["output_dir"] = str(folder)
+    _save_settings(data)
+
+
+# Actualizaciones automáticas (v1.6.0): activadas por defecto, para que
+# quien no sabe de informática no tenga que hacer nada cuando salga una
+# versión nueva. Se puede desactivar con el interruptor de la interfaz.
+DEFAULT_AUTO_UPDATE = True
+
+
+def load_auto_update() -> bool:
+    """¿Actualizaciones automáticas? (clave auto_update de settings)."""
+    value = _load_settings().get("auto_update")
+    return value if isinstance(value, bool) else DEFAULT_AUTO_UPDATE
+
+
+def save_auto_update(enabled: bool) -> None:
+    """Guarda el ajuste de actualizaciones automáticas."""
+    data = _load_settings()
+    data["auto_update"] = bool(enabled)
+    _save_settings(data)
 
 
 def get_output_dir() -> Path:
