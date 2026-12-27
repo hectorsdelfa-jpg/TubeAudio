@@ -26,13 +26,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-# Calidades de audio permitidas (kbps). La UI ofrece exactamente estas tres.
+# Calidades de audio permitidas (kbps). La UI ofrece exactamente estas
+# tres, en este orden (la mejor primero). Desde v1.5.0 la calidad por
+# defecto es SIEMPRE la máxima (320): es lo que pidió Héctor para que
+# nadie tenga que tocar nada.
 QUALITIES: dict[str, str] = {
-    "128": "128",
-    "192": "192",
     "320": "320",
+    "192": "192",
+    "128": "128",
 }
-DEFAULT_QUALITY = "192"
+DEFAULT_QUALITY = "320"
 
 # Callback de progreso: recibe (estado, porcentaje | None, texto)
 # estado: "downloading" | "processing" | "finished" | "error"
@@ -376,31 +379,75 @@ ANDROID_FALLBACK_NOTE = (
 
 def default_output_dir() -> Path:
     """
-    Carpeta de salida por defecto según la plataforma.
+    Carpeta de salida por defecto según la plataforma (v1.5.0).
 
-    - Android: carpeta pública Download/TubeAudio si existe la ruta
-      típica de almacenamiento compartido; si no, la carpeta de descargas
-      del usuario dentro de su home de la app.
-    - Escritorio (Windows/macOS/Linux): ~/Downloads/TubeAudio
-      (con respaldo a ~/Music/TubeAudio y por último ~/TubeAudio).
+    Desde v1.5.0 la carpeta por defecto es la carpeta de MÚSICA del
+    sistema (antes era Descargas y nadie la encontraba):
+
+    - Escritorio (Windows/macOS/Linux): ~/Music, tal cual.
+    - Android: la carpeta pública Music/TubeAudio si existe la ruta
+      típica de almacenamiento compartido; si no, Download/TubeAudio.
     """
     # Android expone estas variables / rutas en la mayoría de runtimes.
     android_storage = os.environ.get("ANDROID_STORAGE") or os.environ.get(
         "EXTERNAL_STORAGE"
     )
+    shared_music = Path("/storage/emulated/0/Music")
     shared_download = Path("/storage/emulated/0/Download")
-    if android_storage or shared_download.is_dir():
+    if android_storage or shared_download.is_dir() or shared_music.is_dir():
+        if shared_music.is_dir():
+            return shared_music / "TubeAudio"
         base = shared_download if shared_download.is_dir() else Path(android_storage) / "Download"  # type: ignore[arg-type]
         return base / "TubeAudio"
 
-    home = Path.home()
-    downloads = home / "Downloads"
-    if downloads.is_dir():
-        return downloads / "TubeAudio"
-    music = home / "Music"
-    if music.is_dir():
-        return music / "TubeAudio"
-    return home / "TubeAudio"
+    return Path.home() / "Music"
+
+
+# ---------------------------------------------------------------------------
+# Carpeta elegida por el usuario (persistente, v1.5.0)
+#
+# Hasta la v1.4.0 la carpeta se escribía en un campo de texto y NO se
+# guardaba: al cerrar y reabrir la app volvía la de por defecto (el fallo
+# que vio el tío de Héctor). Ahora la elección se guarda en un JSON en
+# ~/.tubeaudio/settings.json y se lee en cada arranque.
+# ---------------------------------------------------------------------------
+
+_SETTINGS_PATH = Path.home() / ".tubeaudio" / "settings.json"
+
+
+def load_saved_output_dir() -> Optional[Path]:
+    """Carpeta guardada por el usuario, o None si nunca eligió una."""
+    try:
+        import json
+
+        data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
+        value = data.get("output_dir") if isinstance(data, dict) else None
+        if isinstance(value, str) and value.strip():
+            return Path(value.strip()).expanduser()
+    except Exception:
+        pass
+    return None
+
+
+def save_output_dir(folder) -> None:
+    """Guarda la carpeta elegida para los próximos arranques."""
+    try:
+        import json
+
+        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _SETTINGS_PATH.write_text(
+            json.dumps({"output_dir": str(folder)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        # Si no se puede guardar, la app sigue funcionando con la
+        # carpeta actual durante esta sesión.
+        pass
+
+
+def get_output_dir() -> Path:
+    """La carpeta a usar: la guardada por el usuario o la de por defecto."""
+    return load_saved_output_dir() or default_output_dir()
 
 
 def normalize_quality(quality: str | int | None) -> str:
