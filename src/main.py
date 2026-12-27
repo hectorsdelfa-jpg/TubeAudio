@@ -74,8 +74,15 @@ def _build_ui(page: ft.Page) -> None:
         DownloadError,
         download,
         get_output_dir,
+        is_android,
         open_output_folder,
         save_output_dir,
+    )
+    from updater import (
+        VERSION,
+        UpdateError,
+        check_for_update,
+        download_and_apply_update,
     )
 
     page.title = APP_NAME
@@ -338,6 +345,143 @@ def _build_ui(page: ft.Page) -> None:
     download_button.on_click = run_download
 
     # ------------------------------------------------------------------
+    # Auto-actualización desde GitHub Releases (v1.6.0)
+    # ------------------------------------------------------------------
+    update_info: dict = {"info": None}
+
+    update_version_text = ft.Text("")
+    update_progress = ft.ProgressBar(value=0, visible=False)
+    update_progress_text = ft.Text("", visible=False)
+    later_button = ft.TextButton("Más tarde")
+    now_button = ft.ElevatedButton("Actualizar ahora")
+    update_dialog = ft.AlertDialog(
+        title=ft.Text("Actualización disponible"),
+        content=ft.Column(
+            [update_version_text, update_progress, update_progress_text],
+            tight=True,
+        ),
+        actions=[later_button, now_button],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+
+    def open_update_dialog() -> None:
+        try:
+            page.open(update_dialog)
+        except Exception:
+            page.dialog = update_dialog
+            update_dialog.open = True
+            page.update()
+
+    def close_update_dialog() -> None:
+        try:
+            page.close(update_dialog)
+        except Exception:
+            update_dialog.open = False
+            page.update()
+
+    later_button.on_click = lambda _e: close_update_dialog()
+
+    def show_update_dialog(info: dict) -> None:
+        update_info["info"] = info
+        update_version_text.value = (
+            f"Estás en la versión v{VERSION} y hay una nueva: "
+            f"v{info['version']}.\n¿Quieres actualizar ahora?"
+        )
+        update_progress.visible = False
+        update_progress.value = 0
+        update_progress_text.visible = False
+        update_progress_text.value = ""
+        later_button.disabled = False
+        now_button.disabled = False
+        open_update_dialog()
+        page.update()
+
+    def run_update_now(_event) -> None:
+        info = update_info.get("info")
+        if not info:
+            close_update_dialog()
+            return
+        if is_android():
+            # En Android no se sobrescribe la app: se abre la descarga
+            # del APK y el usuario lo instala encima.
+            page.launch_url(info["download_url"])
+            close_update_dialog()
+            return
+
+        later_button.disabled = True
+        now_button.disabled = True
+        update_progress.visible = True
+        update_progress.value = 0
+        update_progress_text.visible = True
+        update_progress_text.value = "Descargando la actualización…"
+        page.update()
+
+        def on_update_progress(percent) -> None:
+            if percent is not None:
+                update_progress.value = percent / 100.0
+                update_progress_text.value = (
+                    f"Descargando la actualización… {percent:.0f}%"
+                )
+            else:
+                update_progress.value = None
+                update_progress_text.value = "Descargando la actualización…"
+            page.update()
+
+        def worker() -> None:
+            try:
+                result = download_and_apply_update(info, on_update_progress)
+                if result:
+                    # Modo desarrollo: no se toca nada, se abre la
+                    # página de la Release en el navegador.
+                    page.launch_url(result)
+                    close_update_dialog()
+                    status_text.value = (
+                        "Se ha abierto la página de la nueva versión "
+                        "en el navegador."
+                    )
+                    page.update()
+            except UpdateError as exc:
+                update_progress.visible = False
+                update_progress_text.value = f"⚠️ {exc}"
+                later_button.disabled = False
+                now_button.disabled = False
+                status_text.value = f"⚠️ No se pudo actualizar: {exc}"
+                page.update()
+            except Exception as exc:
+                update_progress.visible = False
+                update_progress_text.value = f"⚠️ Error inesperado: {exc}"
+                later_button.disabled = False
+                now_button.disabled = False
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    now_button.on_click = run_update_now
+
+    def run_update_check(manual: bool) -> None:
+        def worker() -> None:
+            try:
+                info = check_for_update()
+            except Exception:
+                info = None
+            if info:
+                show_update_dialog(info)
+            elif manual:
+                status_text.value = (
+                    f"Ya tienes la última versión (v{VERSION})."
+                )
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    update_button = ft.IconButton(
+        icon=ft.Icons.SYSTEM_UPDATE,
+        tooltip="Buscar actualizaciones",
+        icon_size=26,
+        on_click=lambda _e: run_update_check(manual=True),
+    )
+
+    # ------------------------------------------------------------------
     # Construcción visual: tarjetas de pasos grandes y claras
     # ------------------------------------------------------------------
     def step_card(number: int, icon, title: str, controls: list) -> ft.Container:
@@ -383,7 +527,9 @@ def _build_ui(page: ft.Page) -> None:
                                 size=14),
                     ],
                     spacing=0,
+                    expand=True,
                 ),
+                update_button,
             ],
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
@@ -432,6 +578,9 @@ def _build_ui(page: ft.Page) -> None:
         ft.Divider(),
         ft.Text(LEGAL_FOOTER, size=11, italic=True),
     )
+
+    # Comprobación silenciosa de actualizaciones al arrancar.
+    run_update_check(manual=False)
 
 
 def main(page: ft.Page) -> None:
