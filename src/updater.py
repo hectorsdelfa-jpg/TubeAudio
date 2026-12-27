@@ -1,0 +1,278 @@
+"""
+updater.py — Auto-actualización de TubeAudio desde GitHub Releases.
+
+Solo biblioteca estándar. Comprueba la última Release del repo, compara
+versiones y, si hay una más nueva, descarga el .zip de la plataforma,
+lo deja en una carpeta temporal y lanza un script (.bat en Windows,
+.sh en macOS) que espera a que la app se cierre, sustituye los archivos
+de la instalación, relanza la app y se borra a sí mismo.
+
+Nunca toca ~/.tubeaudio/ (ni settings.json ni el ffmpeg descargado):
+solo sustituye la carpeta de instalación del programa.
+
+En Android no se sobrescribe nada: la UI abre la URL del APK en el
+navegador y el usuario lo instala encima, como cualquier APK.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+VERSION = "1.6.0"
+REPO = "hectorsdelfa-jpg/TubeAudio"
+_API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+
+ASSET_NAMES = {
+    "windows": "TubeAudio-Windows.zip",
+    "macos": "TubeAudio-macOS.zip",
+    "android": "app-release.apk",
+}
+
+
+class UpdateError(Exception):
+    """Error controlado de actualización (mensaje listo para mostrar)."""
+
+
+def parse_version(v: str) -> tuple[int, ...]:
+    """'v1.10.0' -> (1, 10, 0). Comparar tuplas ordena bien las versiones."""
+    text = (v or "").strip().lstrip("vV")
+    parts = []
+    for chunk in text.split("."):
+        digits = "".join(c for c in chunk if c.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) if parts else (0,)
+
+
+def _is_android() -> bool:
+    return (
+        sys.platform == "android"
+        or hasattr(sys, "getandroidapilevel")
+        or bool(os.environ.get("ANDROID_ARGUMENT"))
+    )
+
+
+def platform_key() -> str:
+    """'windows' | 'macos' | 'android' | 'other'."""
+    if _is_android():
+        return "android"
+    system = platform.system()
+    if system == "Windows":
+        return "windows"
+    if system == "Darwin":
+        return "macos"
+    return "other"
+
+
+def check_for_update() -> dict | None:
+    """
+    Consulta la última Release de GitHub.
+
+    Devuelve un dict {version, download_url, asset_name, html_url, size}
+    si hay una versión más nueva que VERSION con el asset de esta
+    plataforma; None si ya está al día, si no hay asset aplicable o si
+    la red falla (la comprobación silenciosa nunca molesta con errores).
+    """
+    key = platform_key()
+    asset_name = ASSET_NAMES.get(key)
+    if asset_name is None:
+        return None
+    try:
+        request = urllib.request.Request(
+            _API_URL,
+            headers={"User-Agent": "TubeAudio-Updater",
+                     "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+    tag = str(data.get("tag_name") or "")
+    if parse_version(tag) <= parse_version(VERSION):
+        return None
+    for asset in data.get("assets") or []:
+        if asset.get("name") == asset_name:
+            return {
+                "version": tag.lstrip("vV"),
+                "download_url": str(asset.get("browser_download_url") or ""),
+                "asset_name": asset_name,
+                "html_url": str(data.get("html_url") or ""),
+                "size": int(asset.get("size") or 0),
+            }
+    return None
+
+
+def _download(url: str, dest: Path, expected_size: int, progress_cb) -> None:
+    """Descarga url a dest reportando el porcentaje (0-100) o None."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "TubeAudio-Updater"}
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        total = int(response.headers.get("Content-Length") or expected_size or 0)
+        done = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                if progress_cb is not None:
+                    progress_cb(done * 100.0 / total if total else None)
+    if progress_cb is not None:
+        progress_cb(100.0)
+
+
+def _find_root_with_file(folder: Path, filename: str) -> Path | None:
+    """La carpeta (dentro de folder) que contiene filename, o None."""
+    direct = folder / filename
+    if direct.is_file():
+        return folder
+    for path in folder.rglob(filename):
+        if path.is_file():
+            return path.parent
+    return None
+
+
+def _find_app_bundle(folder: Path) -> Path | None:
+    """El primer paquete .app dentro de folder, o None."""
+    if folder.suffix == ".app":
+        return folder
+    for path in folder.rglob("*.app"):
+        if path.is_dir():
+            return path
+    return None
+
+
+def _current_app_bundle() -> Path | None:
+    """El .app en ejecución (buscando hacia arriba desde sys.executable)."""
+    current = Path(sys.executable).resolve()
+    for parent in current.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def _windows_bat(staging_root: Path, install_dir: Path, work_dir: Path) -> str:
+    exe = install_dir / "TubeAudio.exe"
+    return "\r\n".join([
+        "@echo off",
+        "timeout /t 2 /nobreak > nul",
+        f'robocopy "{staging_root}" "{install_dir}" /E /IS /IT /NFL /NDL /NJH /NJS /nc /ns /np',
+        f'start "" "{exe}"',
+        f'rd /s /q "{work_dir}"',
+        'del "%~f0"',
+        "",
+    ])
+
+
+def _mac_sh(new_app: Path, current_app: Path, work_dir: Path) -> str:
+    return "\n".join([
+        "#!/bin/sh",
+        "sleep 2",
+        f'rm -rf "{current_app}"',
+        f'ditto "{new_app}" "{current_app}"',
+        f'open "{current_app}"',
+        f'rm -rf "{work_dir}"',
+        'rm -f "$0"',
+        "",
+    ])
+
+
+def download_and_apply_update(asset_info: dict, progress_cb=None):
+    """
+    Descarga la actualización y deja lanzado el script que la aplica.
+
+    - Windows/macOS: al volver, el script ya está en marcha y esta
+      función cierra la app con os._exit(0) para que el script pueda
+      sustituir los archivos.
+    - En modo desarrollo (ejecutable python, sin build empaquetada) no
+      se toca nada: devuelve la html_url de la Release para que la UI
+      la abra en el navegador.
+    - En Android no hace nada: la UI abre download_url directamente.
+
+    Lanza UpdateError con un mensaje comprensible si algo falla.
+    """
+    key = platform_key()
+    if key == "android":
+        return None
+    if key not in ("windows", "macos"):
+        raise UpdateError("Las actualizaciones automáticas no están "
+                          "disponibles en este sistema.")
+
+    url = str(asset_info.get("download_url") or "")
+    if not url:
+        raise UpdateError("La actualización no trae enlace de descarga.")
+
+    if key == "windows":
+        install_dir = Path(os.path.dirname(os.path.abspath(sys.executable)))
+        exe_name = Path(sys.executable).name.lower()
+        if exe_name.startswith("python") or not (install_dir / "TubeAudio.exe").is_file():
+            return str(asset_info.get("html_url") or "") or None
+    else:
+        current_app = _current_app_bundle()
+        if current_app is None:
+            return str(asset_info.get("html_url") or "") or None
+
+    work_dir = Path(tempfile.mkdtemp(prefix="tubeaudio-update-"))
+    try:
+        zip_path = work_dir / str(asset_info.get("asset_name") or "update.zip")
+        _download(url, zip_path, int(asset_info.get("size") or 0), progress_cb)
+
+        if key == "windows":
+            extract_dir = work_dir / "extract"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path) as archive:
+                archive.extractall(extract_dir)
+            staging_root = _find_root_with_file(extract_dir, "TubeAudio.exe")
+            if staging_root is None:
+                raise UpdateError("El archivo descargado no contiene "
+                                  "TubeAudio.exe; no se ha tocado nada.")
+            bat_path = Path(tempfile.gettempdir()) / "update_tubeaudio.bat"
+            bat_path.write_text(
+                _windows_bat(staging_root, install_dir, work_dir),
+                encoding="utf-8",
+            )
+            subprocess.Popen(
+                ["cmd.exe", "/c", str(bat_path)],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            extract_dir = work_dir / "extract"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            result = subprocess.run(
+                ["ditto", "-x", "-k", str(zip_path), str(extract_dir)],
+                capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                raise UpdateError("No se pudo descomprimir la "
+                                  "actualización descargada.")
+            new_app = _find_app_bundle(extract_dir)
+            if new_app is None:
+                raise UpdateError("El archivo descargado no contiene la "
+                                  "app; no se ha tocado nada.")
+            sh_path = Path(tempfile.gettempdir()) / "update_tubeaudio.sh"
+            sh_path.write_text(
+                _mac_sh(new_app, current_app, work_dir), encoding="utf-8"
+            )
+            sh_path.chmod(0o755)
+            subprocess.Popen(["/bin/sh", str(sh_path)], start_new_session=True)
+    except UpdateError:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise UpdateError(f"No se pudo preparar la actualización: {exc}") from exc
+
+    # El script de actualización ya está en marcha y esperando: salimos
+    # para desbloquear los archivos de la instalación actual.
+    os._exit(0)
