@@ -75,12 +75,15 @@ def _build_ui(page: ft.Page) -> None:
         download,
         get_output_dir,
         is_android,
+        load_auto_update,
         open_output_folder,
+        save_auto_update,
         save_output_dir,
     )
     from updater import (
         VERSION,
         UpdateError,
+        can_self_update,
         check_for_update,
         download_and_apply_update,
     )
@@ -458,21 +461,74 @@ def _build_ui(page: ft.Page) -> None:
 
     now_button.on_click = run_update_now
 
+    def apply_update_silently(info: dict) -> None:
+        # Con las actualizaciones automáticas activadas y la app
+        # empaquetada: se descarga y se aplica sin preguntar, avisando
+        # solo en la línea de estado. Al terminar, el script de relevo
+        # reinicia la app sola (download_and_apply_update no vuelve).
+        status_text.value = f"Actualizando a v{info['version']}…"
+        page.update()
+
+        def on_progress(percent) -> None:
+            if percent is not None:
+                status_text.value = (
+                    f"Actualizando a v{info['version']}… {percent:.0f}%"
+                )
+            page.update()
+
+        try:
+            result = download_and_apply_update(info, on_progress)
+            if result:
+                show_update_dialog(info)
+        except UpdateError as exc:
+            status_text.value = f"⚠️ No se pudo actualizar sola: {exc}"
+            page.update()
+            show_update_dialog(info)
+
     def run_update_check(manual: bool) -> None:
         def worker() -> None:
             try:
                 info = check_for_update()
             except Exception:
                 info = None
-            if info:
+            if not info:
+                if manual:
+                    status_text.value = (
+                        f"Ya tienes la última versión (v{VERSION})."
+                    )
+                    page.update()
+                return
+            if not manual and load_auto_update() and can_self_update():
+                apply_update_silently(info)
+            else:
+                # Manual, ajuste desactivado, Android o modo desarrollo:
+                # decide la persona desde el diálogo.
                 show_update_dialog(info)
-            elif manual:
-                status_text.value = (
-                    f"Ya tienes la última versión (v{VERSION})."
-                )
-                page.update()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    auto_update_switch = ft.Switch(
+        label="Actualizaciones automáticas",
+        value=load_auto_update(),
+    )
+
+    def run_auto_update_toggle(event) -> None:
+        enabled = bool(event.control.value)
+        save_auto_update(enabled)
+        if enabled:
+            status_text.value = (
+                "Actualizaciones automáticas ACTIVADAS: cuando salga "
+                "una versión nueva, la app se actualizará y se "
+                "reiniciará sola."
+            )
+        else:
+            status_text.value = (
+                "Actualizaciones automáticas DESACTIVADAS: te avisaré "
+                "cuando haya una versión nueva y tú decides."
+            )
+        page.update()
+
+    auto_update_switch.on_change = run_auto_update_toggle
 
     update_button = ft.IconButton(
         icon=ft.Icons.SYSTEM_UPDATE,
@@ -571,6 +627,11 @@ def _build_ui(page: ft.Page) -> None:
                 ft.Row([pick_folder_button, open_folder_button]),
                 hint("Si cambias la carpeta, se queda guardada para "
                      "siempre, aunque cierres la app."),
+                ft.Row([auto_update_switch]),
+                hint("Con las actualizaciones automáticas activadas, "
+                     "cuando salga una versión nueva la app se "
+                     "actualiza y se reinicia sola, sin que tengas "
+                     "que hacer nada."),
             ],
         ),
         ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
