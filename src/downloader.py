@@ -215,19 +215,23 @@ def _ffmpeg_base_dirs() -> list[Path]:
     return bases
 
 
-def _find_bundled_ffmpeg() -> Optional[str]:
+def _find_bundled_binary(names) -> Optional[str]:
     """
-    Busca un ffmpeg empaquetado junto a la app.
+    Busca un binario empaquetado junto a la app.
 
     En cada directorio base se comprueba:
       <base>/ffmpeg[.exe]
+      <base>/bin/ffmpeg[.exe]             (carpeta bin/ del bundle:
+                                           así lo empaqueta el
+                                           workflow desde la v3.0.0)
       <base>/ffmpeg/ffmpeg[.exe]          (carpeta ffmpeg/ del proyecto)
       <base>/assets/ffmpeg/ffmpeg[.exe]   (assets de la app, caso Flet)
     """
     for base in _ffmpeg_base_dirs():
         candidates: list[Path] = []
-        for name in _FFMPEG_NAMES:
+        for name in names:
             candidates.append(base / name)
+            candidates.append(base / "bin" / name)
             candidates.append(base / "ffmpeg" / name)
             candidates.append(base / "assets" / "ffmpeg" / name)
         for candidate in candidates:
@@ -236,13 +240,25 @@ def _find_bundled_ffmpeg() -> Optional[str]:
     return None
 
 
+def _find_bundled_ffmpeg() -> Optional[str]:
+    return _find_bundled_binary(_FFMPEG_NAMES)
+
+
+def _ffmpeg_cache_dir() -> Path:
+    """Caché de los binarios auto-descargados, dentro del
+    directorio persistente de configuración (en PC, el
+    ~/.tubeaudio/ffmpeg de siempre)."""
+    return config_dir() / "ffmpeg"
+
+
 def find_ffmpeg(ffmpeg_location: Optional[str] = None) -> Optional[str]:
     """
     Localiza ffmpeg siguiendo este orden:
 
     1. La ruta explícita recibida (parámetro o variable FFMPEG_LOCATION).
-    2. Un ffmpeg empaquetado junto a la app (ver _find_bundled_ffmpeg).
-    3. `ffmpeg` en el PATH del sistema (shutil.which).
+    2. Un ffmpeg empaquetado junto a la app (ver _find_bundled_binary).
+    3. El auto-descargado en la caché de la app.
+    4. `ffmpeg` en el PATH del sistema (shutil.which).
 
     Devuelve la ruta/nombre utilizable, o None si no hay ninguno.
     """
@@ -250,18 +266,320 @@ def find_ffmpeg(ffmpeg_location: Optional[str] = None) -> Optional[str]:
     if explicit:
         if Path(explicit).is_file():
             return str(explicit)
+        if Path(explicit).is_dir():
+            for name in _FFMPEG_NAMES:
+                candidate = Path(explicit) / name
+                if candidate.is_file():
+                    return str(candidate)
         found = shutil.which(explicit)
         if found:
             return found
     bundled = _find_bundled_ffmpeg()
     if bundled:
         return bundled
+    cache_dir = _ffmpeg_cache_dir()
+    for name in _FFMPEG_NAMES:
+        candidate = cache_dir / name
+        if candidate.is_file():
+            return str(candidate)
     return shutil.which("ffmpeg")
 
 
 def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
     """Devuelve True si ffmpeg está accesible (empaquetado o en el PATH)."""
     return find_ffmpeg(ffmpeg_location) is not None
+
+
+# ---------------------------------------------------------------------------
+# ffprobe y la cadena completa de binarios (blindaje v3.0.0)
+#
+# El error que lo destapó, probando la app en Windows: «ERROR:
+# Postprocessing: Unable to embed using ffprobe & ffmpeg; ffprobe
+# not found». yt-dlp incrusta carátula y metadatos con ffprobe, y
+# hasta la v2.0.3 NADA en la app buscaba ffprobe: el zip que la app
+# auto-descargaba en Windows traía ffprobe.exe dentro y la
+# extracción lo tiraba; en macOS la fuente (evermeet) ni siquiera
+# lo incluía en el mismo zip. Resultado: la descarga .m4a se daba
+# por fallida en la fase de postprocesado.
+#
+# Desde la v3.0.0:
+# - Los builds de Windows y macOS EMPAQUETAN ffmpeg y ffprobe en
+#   src/bin/ (lo hace el workflow, y otro paso del workflow
+#   comprueba que ambos quedaron dentro del artefacto).
+# - get_ffmpeg_dir() es el helper único que localiza la carpeta
+#   con los binarios y se pasa como ffmpeg_location a yt-dlp y a
+#   todo el postprocesado propio.
+# - Si falta ffprobe, la descarga NO se da por fallida: se apaga
+#   el incrustado de ffmpeg, se escriben las etiquetas con el
+#   respaldo interno (mutagen) y se avisa en la Consola.
+# ---------------------------------------------------------------------------
+
+_FFPROBE_NAMES = (
+    ("ffprobe.exe", "ffprobe")
+    if os.name == "nt"
+    else ("ffprobe", "ffprobe.exe")
+)
+
+
+def find_ffprobe(ffmpeg_location: Optional[str] = None) -> Optional[str]:
+    """
+    Localiza ffprobe: primero junto al ffmpeg resuelto (el caso
+    normal: vienen en pareja), luego empaquetado, luego en la
+    caché de la app y por último en el PATH.
+    """
+    ffmpeg = find_ffmpeg(ffmpeg_location)
+    if ffmpeg:
+        folder = Path(ffmpeg).parent
+        for name in _FFPROBE_NAMES:
+            candidate = folder / name
+            if candidate.is_file():
+                return str(candidate)
+    bundled = _find_bundled_binary(_FFPROBE_NAMES)
+    if bundled:
+        return bundled
+    cache_dir = _ffmpeg_cache_dir()
+    for name in _FFPROBE_NAMES:
+        candidate = cache_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("ffprobe")
+
+
+def get_ffmpeg_dir(
+    ffmpeg_location: Optional[str] = None,
+) -> Optional[str]:
+    """
+    La carpeta que contiene los binarios de ffmpeg (y ffprobe
+    cuando está), lista para pasar como ffmpeg_location.
+
+    Orden de búsqueda (el de find_ffmpeg): ruta interna
+    empaquetada de la app (sys._MEIPASS, carpeta bin/ del bundle,
+    junto al ejecutable), caché de la app y PATH del sistema.
+    Devuelve None si no hay ffmpeg en ningún sitio.
+    """
+    ffmpeg = find_ffmpeg(ffmpeg_location)
+    if not ffmpeg:
+        return None
+    path = Path(ffmpeg)
+    return str(path.parent) if path.is_file() else str(path)
+
+
+def ffmpeg_toolchain(
+    ffmpeg_location: Optional[str] = None,
+) -> dict:
+    """Estado de la pareja de binarios: {dir, ffmpeg, ffprobe,
+    complete}. complete=False con ffmpeg presente significa
+    «se puede convertir pero no incrustar con ffmpeg»."""
+    ffmpeg = find_ffmpeg(ffmpeg_location)
+    ffprobe = find_ffprobe(ffmpeg_location) if ffmpeg else None
+    return {
+        "dir": get_ffmpeg_dir(ffmpeg_location) if ffmpeg else None,
+        "ffmpeg": ffmpeg,
+        "ffprobe": ffprobe,
+        "complete": bool(ffmpeg and ffprobe),
+    }
+
+
+def _fetch_cover_bytes(info: Optional[dict]) -> Optional[bytes]:
+    """Descarga la miniatura de un resultado de yt-dlp (máx. ~3 MB)."""
+    if not isinstance(info, dict):
+        return None
+    url = info.get("thumbnail")
+    if not url:
+        thumbs = info.get("thumbnails") or []
+        if thumbs and isinstance(thumbs[-1], dict):
+            url = thumbs[-1].get("url")
+    if not url:
+        return None
+    try:
+        import urllib.request
+
+        request = urllib.request.Request(
+            str(url), headers={"User-Agent": "TubeAudio"}
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = response.read(3 * 1024 * 1024)
+        return data or None
+    except Exception:
+        return None
+
+
+def _fallback_metadata(
+    info, file_path, playlist_title: str = ""
+) -> dict:
+    """Metadatos para el respaldo de etiquetas de un archivo:
+    busca la entrada de yt-dlp que corresponde al archivo por su
+    título normalizado y devuelve {title, artist, album, cover}."""
+    entries: list[dict] = []
+    single: dict = {}
+    if isinstance(info, dict):
+        raw_entries = info.get("entries")
+        if isinstance(raw_entries, list):
+            entries = [
+                e for e in raw_entries if isinstance(e, dict)
+            ]
+        else:
+            single = info
+    stem_key = normalize_match_key(Path(file_path).stem)
+    match: dict = {}
+    for entry in entries:
+        entry_key = normalize_match_key(entry.get("title"))
+        if entry_key and (
+            entry_key in stem_key or stem_key in entry_key
+        ):
+            match = entry
+            break
+    if not match and len(entries) == 1:
+        match = entries[0]
+    source = match or single
+    title = (
+        str(source.get("title") or "")
+        or clean_title(Path(file_path).stem)
+    )
+    artist = str(
+        source.get("artist")
+        or source.get("uploader")
+        or source.get("channel")
+        or ""
+    )
+    album = str(source.get("album") or playlist_title or "")
+    cover = _fetch_cover_bytes(source) if source else None
+    return {
+        "title": title, "artist": artist, "album": album,
+        "cover": cover,
+    }
+
+
+def _apply_mutagen_tags(
+    file_path,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    cover_bytes: Optional[bytes] = None,
+) -> bool:
+    """
+    Respaldo de etiquetas sin ffprobe (v3.0.0): escribe título,
+    artista, álbum y carátula con mutagen (Python puro, sin
+    binarios) en .mp3, .m4a, .flac y .opus.
+
+    Se usa cuando el incrustado de ffmpeg no pudo hacerse por
+    falta de ffprobe: la canción se conserva igualmente con sus
+    etiquetas. Cualquier fallo devuelve False, jamás lanza.
+    """
+    try:
+        import mutagen
+
+        target = Path(file_path)
+        suffix = target.suffix.lower()
+        if suffix == ".mp3":
+            from mutagen.id3 import (
+                APIC,
+                ID3,
+                TALB,
+                TIT2,
+                TPE1,
+            )
+
+            try:
+                tags = ID3(str(target))
+            except Exception:
+                tags = ID3()
+            if title:
+                tags.delall("TIT2")
+                tags.add(TIT2(encoding=3, text=title))
+            if artist:
+                tags.delall("TPE1")
+                tags.add(TPE1(encoding=3, text=artist))
+            if album:
+                tags.delall("TALB")
+                tags.add(TALB(encoding=3, text=album))
+            if cover_bytes:
+                mime = (
+                    "image/png"
+                    if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                    else "image/jpeg"
+                )
+                tags.delall("APIC")
+                tags.add(APIC(
+                    encoding=3, mime=mime, type=3, desc="",
+                    data=cover_bytes,
+                ))
+            tags.save(str(target))
+            return True
+        if suffix == ".m4a":
+            from mutagen.mp4 import MP4, MP4Cover
+
+            audio = MP4(str(target))
+            if audio.tags is None:
+                audio.add_tags()
+            if title:
+                audio.tags["\xa9nam"] = [title]
+            if artist:
+                audio.tags["\xa9ART"] = [artist]
+            if album:
+                audio.tags["\xa9alb"] = [album]
+            if cover_bytes:
+                fmt = (
+                    MP4Cover.FORMAT_PNG
+                    if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                    else MP4Cover.FORMAT_JPEG
+                )
+                audio.tags["covr"] = [MP4Cover(cover_bytes, fmt)]
+            audio.save()
+            return True
+        if suffix == ".flac":
+            from mutagen.flac import FLAC, Picture
+
+            audio = FLAC(str(target))
+            if title:
+                audio["title"] = title
+            if artist:
+                audio["artist"] = artist
+            if album:
+                audio["album"] = album
+            if cover_bytes:
+                picture = Picture()
+                picture.data = cover_bytes
+                picture.type = 3
+                picture.mime = (
+                    "image/png"
+                    if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                    else "image/jpeg"
+                )
+                audio.clear_pictures()
+                audio.add_picture(picture)
+            audio.save()
+            return True
+        if suffix == ".opus":
+            import base64
+
+            from mutagen.flac import Picture
+            from mutagen.oggopus import OggOpus
+
+            audio = OggOpus(str(target))
+            if title:
+                audio["title"] = title
+            if artist:
+                audio["artist"] = artist
+            if album:
+                audio["album"] = album
+            if cover_bytes:
+                picture = Picture()
+                picture.data = cover_bytes
+                picture.type = 3
+                picture.mime = (
+                    "image/png"
+                    if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                    else "image/jpeg"
+                )
+                audio["METADATA_BLOCK_PICTURE"] = [
+                    base64.b64encode(picture.write()).decode("ascii")
+                ]
+            audio.save()
+            return True
+    except Exception:
+        return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -274,20 +592,31 @@ def is_ffmpeg_available(ffmpeg_location: Optional[str] = None) -> bool:
 # intenta (los binarios externos no se pueden ejecutar de forma fiable).
 # ---------------------------------------------------------------------------
 
-_FFMPEG_CACHE_DIR = Path.home() / ".tubeaudio" / "ffmpeg"
 _ensure_ffmpeg_attempted = False
 
 
-def _ffmpeg_download_url() -> Optional[str]:
-    """URL del build estático de ffmpeg para esta plataforma de escritorio."""
+def _ffmpeg_download_sources() -> list[tuple[str, str]]:
+    """
+    (url_del_zip, binario_a_extraer) para completar la pareja
+    ffmpeg + ffprobe en la caché, por plataforma de escritorio.
+
+    Windows: un solo zip de BtbN que trae los dos .exe en bin/.
+    macOS: evermeet publica ffmpeg y ffprobe en zips separados
+    (su endpoint «getrelease» murió con un 410: se usan las URLs
+    versionadas, verificadas).
+    """
     if os.name == "nt":
-        return (
+        url = (
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/"
             "latest/ffmpeg-master-latest-win64-gpl.zip"
         )
+        return [(url, "ffmpeg.exe"), (url, "ffprobe.exe")]
     if sys.platform == "darwin":
-        return "https://evermeet.cx/ffmpeg/getrelease/zip"
-    return None
+        return [
+            ("https://evermeet.cx/ffmpeg/ffmpeg-7.1.zip", "ffmpeg"),
+            ("https://evermeet.cx/ffmpeg/ffprobe-7.1.zip", "ffprobe"),
+        ]
+    return []
 
 
 def ensure_ffmpeg(
@@ -298,30 +627,38 @@ def ensure_ffmpeg(
 
     - Si ya hay ffmpeg (empaquetado o en el PATH), lo devuelve tal cual.
     - En Android devuelve None sin intentarlo.
-    - En Windows/macOS sin ffmpeg: lo descarga a ~/.tubeaudio/ffmpeg
-      (con aviso por el callback de progreso) y devuelve la ruta. Si la
-      descarga falla (sin red, URL caída…), devuelve None.
+    - En Windows/macOS sin la pareja completa: descarga a la caché
+      de la app TANTO ffmpeg COMO ffprobe (antes solo se extraía
+      ffmpeg y el ffprobe del zip se tiraba: de ahí el error
+      «ffprobe not found» al incrustar en .m4a) y devuelve la ruta
+      de ffmpeg. Si la descarga falla, devuelve lo que haya.
     - Solo se intenta descargar una vez por proceso.
     """
     global _ensure_ffmpeg_attempted
 
     found = find_ffmpeg()
-    if found:
+    if found and find_ffprobe():
         return found
     if is_android():
-        return None
+        return found
 
-    binary_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-    cached = _FFMPEG_CACHE_DIR / binary_name
-    if cached.is_file():
+    cache_dir = _ffmpeg_cache_dir()
+    ffmpeg_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    cached = cache_dir / ffmpeg_name
+    if found:
+        # Hay ffmpeg pero falta ffprobe: se intenta completar la
+        # pareja en la caché sin tocar el ffmpeg que ya funciona.
+        if _ensure_ffmpeg_attempted:
+            return found
+    elif cached.is_file():
         return str(cached)
     if _ensure_ffmpeg_attempted:
-        return None
+        return found
     _ensure_ffmpeg_attempted = True
 
-    url = _ffmpeg_download_url()
-    if url is None:
-        return None
+    sources = _ffmpeg_download_sources()
+    if not sources:
+        return found
 
     try:
         import urllib.request
@@ -331,27 +668,43 @@ def ensure_ffmpeg(
             on_progress(
                 "processing",
                 None,
-                "Descargando ffmpeg (solo la primera vez)…",
+                "Descargando ffmpeg y ffprobe "
+                "(solo la primera vez)…",
             )
-        _FFMPEG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        zip_path = _FFMPEG_CACHE_DIR / "ffmpeg-download.zip"
-        urllib.request.urlretrieve(url, zip_path)
-        with zipfile.ZipFile(zip_path) as archive:
-            members = [
-                name
-                for name in archive.namelist()
-                if Path(name).name == binary_name
-            ]
-            if not members:
-                return None
-            with archive.open(members[0]) as src, open(cached, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-        zip_path.unlink(missing_ok=True)
-        if os.name != "nt":
-            cached.chmod(0o755)
-        return str(cached) if cached.is_file() else None
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        downloaded_zips: dict[str, Path] = {}
+        for url, binary_name in sources:
+            target = cache_dir / binary_name
+            if target.is_file():
+                continue
+            zip_path = downloaded_zips.get(url)
+            if zip_path is None:
+                zip_path = cache_dir / (
+                    "ffmpeg-download-"
+                    + str(abs(hash(url)) % 99999) + ".zip"
+                )
+                urllib.request.urlretrieve(url, zip_path)
+                downloaded_zips[url] = zip_path
+            with zipfile.ZipFile(zip_path) as archive:
+                members = [
+                    name
+                    for name in archive.namelist()
+                    if Path(name).name == binary_name
+                ]
+                if not members:
+                    continue
+                with archive.open(members[0]) as src, \
+                        open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            if os.name != "nt" and target.is_file():
+                target.chmod(0o755)
+        for zip_path in downloaded_zips.values():
+            zip_path.unlink(missing_ok=True)
     except Exception:
-        return None
+        pass
+    if cached.is_file():
+        return str(cached)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +1104,13 @@ def _resolve_config_dir() -> Path:
     if storage:
         return Path(storage) / ".tubeaudio"
     return Path.home() / ".tubeaudio"
+
+
+def config_dir() -> Path:
+    """Directorio persistente de configuración, resuelto en el
+    momento de la llamada (lo usan también los módulos nuevos
+    de la v3.0.0: playlists, marcadores y estadísticas)."""
+    return _resolve_config_dir()
 
 
 _SETTINGS_PATH = _resolve_config_dir() / "settings.json"
@@ -1346,13 +1706,35 @@ def _read_m4a_tags(path: Path) -> dict:
 
 
 def read_audio_tags(path) -> dict:
-    """Etiquetas {artist, album} de un audio, si las tiene."""
+    """Etiquetas {title, artist, album, ...} de un audio, si las
+    tiene. MP3 y M4A se leen con los lectores propios; FLAC y
+    Opus, con mutagen (v3.0.0: el respaldo de etiquetas escribe
+    en esos formatos y la biblioteca debe poder leerlos)."""
     target = Path(path)
     try:
-        if target.suffix.lower() == ".mp3":
+        suffix = target.suffix.lower()
+        if suffix == ".mp3":
             return _read_id3_tags(target)
-        if target.suffix.lower() == ".m4a":
+        if suffix == ".m4a":
             return _read_m4a_tags(target)
+        if suffix in (".flac", ".opus"):
+            import mutagen
+
+            audio = mutagen.File(str(target))
+            if audio is not None and getattr(audio, "tags", None):
+                tags = audio.tags
+                def _first(key):
+                    values = tags.get(key) or tags.get(key.upper())
+                    return str(values[0]) if values else ""
+
+                return {
+                    "title": _first("title"),
+                    "artist": _first("artist"),
+                    "album": _first("album"),
+                    "year": _first("date"),
+                    "genre": _first("genre"),
+                    "bpm": None,
+                }
     except Exception:
         pass
     return {}
@@ -1480,6 +1862,7 @@ def build_ydl_opts(
     rate_limit_kbps: int = 0,
     mp3_bitrate: str | None = None,
     download_range: tuple | None = None,
+    ffprobe_available: Optional[bool] = None,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -1496,6 +1879,14 @@ def build_ydl_opts(
     out_dir = Path(output_dir).expanduser()
     fmt = normalize_audio_format(audio_format) if audio_format else None
     mode = normalize_quality_mode(quality_mode)
+    # Blindaje ffprobe (v3.0.0): incrustar carátula/metadatos con
+    # ffmpeg exige ffprobe; sin él, esos postprocesadores se
+    # apagan (la descarga sigue y las etiquetas se escriben con
+    # el respaldo de mutagen en download()). A yt-dlp se le pasa
+    # siempre la CARPETA de los binarios (get_ffmpeg_dir()).
+    if ffprobe_available is None:
+        ffprobe_available = find_ffprobe(ffmpeg_location) is not None
+    ffmpeg_dir = get_ffmpeg_dir(ffmpeg_location)
 
     opts: dict = {
         "format": "bestaudio/best",
@@ -1546,25 +1937,29 @@ def build_ydl_opts(
     )
     if fmt == "m4a":
         # M4A nativo sin recodificar: selector según el modo, con
-        # metadatos y miniatura si hay ffmpeg. (El antiguo WebM ahora
-        # es Opus convertido: ver la rama de extracción.)
+        # metadatos y miniatura si la pareja ffmpeg+ffprobe está
+        # completa. Sin ffprobe, incrustar haría FALLAR la
+        # descarga («Unable to embed using ffprobe & ffmpeg»):
+        # se apaga y las etiquetas van por el respaldo interno.
+        # (El antiguo WebM ahora es Opus convertido: ver la rama
+        # de extracción.)
         opts["format"] = NATIVE_SELECTORS[(fmt, mode)]
-        resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
-        if resolved_ffmpeg:
-            opts["ffmpeg_location"] = resolved_ffmpeg
+        if ffmpeg_dir:
+            opts["ffmpeg_location"] = ffmpeg_dir
             native_pps = [
                 pp for pp in (sponsor_pp, chapters_pp) if pp is not None
             ]
-            native_pps.append(
-                {"key": "FFmpegMetadata", "add_metadata": True}
-            )
-            opts["writethumbnail"] = True
-            native_pps.append(
-                {
-                    "key": "EmbedThumbnail",
-                    "already_have_thumbnail": False,
-                }
-            )
+            if ffprobe_available:
+                native_pps.append(
+                    {"key": "FFmpegMetadata", "add_metadata": True}
+                )
+                opts["writethumbnail"] = True
+                native_pps.append(
+                    {
+                        "key": "EmbedThumbnail",
+                        "already_have_thumbnail": False,
+                    }
+                )
             opts["postprocessors"] = native_pps
     elif fmt in EXTRACT_FORMATS and convert_to_mp3:
         # Conversión con ffmpeg al formato elegido (Bloque 2): MP3
@@ -1582,7 +1977,7 @@ def build_ydl_opts(
             bitrate = "192" if mode == "max" else "96"
         else:
             bitrate = "0"
-        opts["writethumbnail"] = fmt == "mp3"
+        opts["writethumbnail"] = fmt == "mp3" and ffprobe_available
         extract_pps = [pp for pp in (sponsor_pp,) if pp is not None]
         extract_pps.append(
             {
@@ -1593,20 +1988,24 @@ def build_ydl_opts(
         )
         if chapters_pp is not None:
             extract_pps.append(chapters_pp)
-        extract_pps.append(
-            {"key": "FFmpegMetadata", "add_metadata": True}
-        )
-        if fmt == "mp3":
+        # Metadatos y miniatura solo con ffprobe presente: sin
+        # él, FFmpegMetadata/EmbedThumbnail tumban la descarga
+        # en el postprocesado (blindaje v3.0.0). La conversión
+        # en sí (FFmpegExtractAudio) solo necesita ffmpeg.
+        if ffprobe_available:
             extract_pps.append(
-                {
-                    "key": "EmbedThumbnail",
-                    "already_have_thumbnail": False,
-                }
+                {"key": "FFmpegMetadata", "add_metadata": True}
             )
+            if fmt == "mp3":
+                extract_pps.append(
+                    {
+                        "key": "EmbedThumbnail",
+                        "already_have_thumbnail": False,
+                    }
+                )
         opts["postprocessors"] = extract_pps
-        resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
-        if resolved_ffmpeg:
-            opts["ffmpeg_location"] = resolved_ffmpeg
+        if ffmpeg_dir:
+            opts["ffmpeg_location"] = ffmpeg_dir
     elif fmt in EXTRACT_FORMATS:
         # Sin ffmpeg no se puede convertir: audio original tal cual
         # (download() avisa o corta antes según la plataforma).
@@ -1976,6 +2375,17 @@ def download(
         # Respaldo v1.2.0: en escritorio, si el paquete no traía ffmpeg,
         # se descarga una vez y se reutiliza (ver ensure_ffmpeg).
         resolved_ffmpeg = ensure_ffmpeg(on_progress)
+    # Blindaje ffprobe (v3.0.0): con ffmpeg pero sin ffprobe, el
+    # incrustado de carátula/metadatos de yt-dlp se apaga en
+    # build_ydl_opts (antes tumbaba la descarga en .m4a) y las
+    # etiquetas se escriben al final con el respaldo de mutagen.
+    have_ffprobe = bool(
+        resolved_ffmpeg is not None
+        and find_ffprobe(resolved_ffmpeg) is not None
+    )
+    ffprobe_missing = bool(
+        resolved_ffmpeg is not None and not have_ffprobe
+    )
     # En Android se ignora el formato de escritorio: sin ffmpeg no hay
     # conversión que valga, se guarda el audio original como siempre.
     # En escritorio, MP3/Opus/FLAC/WAV se convierten con ffmpeg.
@@ -2159,6 +2569,7 @@ def download(
         restrict_filenames=restrict_names,
         cookies_file=cookies_file,
         rate_limit_kbps=rate_limit,
+        ffprobe_available=have_ffprobe,
         mp3_bitrate="192" if usb_letter is not None else bitrate_mp3,
         download_range=download_range,
     )
@@ -2383,6 +2794,51 @@ def download(
                         trim_silence=trim,
                         fade_seconds=fade,
                     )
+
+    # Respaldo de etiquetas (v3.0.0): si el incrustado de ffmpeg
+    # no se hizo —falta ffprobe, o no hay ffmpeg (móvil)—, las
+    # etiquetas y la carátula se escriben con mutagen antes de
+    # organizar (así la organización por artista/álbum también
+    # funciona en modo degradado). La descarga jamás depende de
+    # este paso: si falla, el archivo se queda tal cual.
+    embed_done_by_ffmpeg = bool(
+        have_ffprobe
+        and resolved_ffmpeg
+        and (extract_codec == "mp3"
+             or (fmt == "m4a" and not extract_codec))
+    )
+    if collected_files and not embed_done_by_ffmpeg:
+        tagged_count = 0
+        for file_path in collected_files:
+            if Path(file_path).suffix.lower() not in (
+                ".mp3", ".m4a", ".flac", ".opus",
+            ):
+                continue
+            meta = _fallback_metadata(info, file_path, playlist_title)
+            if _apply_mutagen_tags(
+                file_path,
+                title=meta["title"],
+                artist=meta["artist"],
+                album=meta["album"],
+                cover_bytes=meta["cover"],
+            ):
+                tagged_count += 1
+        if on_progress is not None and ffprobe_missing:
+            if tagged_count:
+                on_progress(
+                    "processing", None,
+                    "ℹ️ En este equipo falta ffprobe: la música "
+                    "se ha guardado bien y las etiquetas se han "
+                    "escrito con el respaldo interno, sin "
+                    "incrustar la carátula con ffmpeg.",
+                )
+            else:
+                on_progress(
+                    "processing", None,
+                    "ℹ️ En este equipo falta ffprobe: la música "
+                    "se ha guardado bien, pero sin carátula ni "
+                    "metadatos incrustados.",
+                )
 
     # Organización en subcarpetas (ajuste con memoria): se mueven las
     # descargas nuevas a su sitio según los metadatos. En modo USB no
@@ -3038,6 +3494,8 @@ def run_diagnostics(output_dir=None) -> dict:
         result["ytdlp_version"] = None
     ffmpeg_location = find_ffmpeg()
     result["ffmpeg_path"] = ffmpeg_location
+    result["ffprobe_path"] = find_ffprobe()
+    result["ffmpeg_dir"] = get_ffmpeg_dir()
     result["ffmpeg_version"] = None
     binary = _ffmpeg_binary(ffmpeg_location)
     if binary is not None:

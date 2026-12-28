@@ -77,9 +77,20 @@ cada persona haga de esta herramienta.
 - Barra de progreso, estado en directo y registro de actividad en pantalla.
 - MP3 con **miniatura incrustada y metadatos** (título, etc.) vía ffmpeg.
 - Tema oscuro e interfaz en español.
+- **Reproductor completo (v3.0)**: pestaña «Reproductor» con
+  «Reproduciendo ahora» (carátula grande y fondo con el color de la
+  portada), letras sincronizadas .lrc en modo karaoke, playlists
+  locales, cola editable con «Reproducir siguiente», marcadores por
+  canción, temporizador con fundido, mix local, estadísticas
+  («Tu Wrapped») y explorador con filtros. Mini-barra de
+  reproducción siempre visible mientras suena algo.
 - Búsqueda automática de ffmpeg: primero el **empaquetado con la app**
-  (las builds oficiales de Windows/macOS lo traen dentro) y después el
-  del sistema (PATH).
+  (las builds oficiales de Windows/macOS traen **ffmpeg y ffprobe**
+  dentro, en `src/bin/`, y el workflow comprueba que ambos quedaron
+  en el artefacto) y después el del sistema (PATH). Si algún día
+  faltara ffprobe, la descarga no falla: se guarda sin incrustar
+  con ffmpeg y las etiquetas se escriben con el respaldo interno
+  (mutagen), con aviso en la Consola.
 - En Android, si no hay ffmpeg utilizable, guarda el audio en su
   **formato original** (m4a/webm) y lo avisa en pantalla, en lugar de
   cerrarse o dar un error.

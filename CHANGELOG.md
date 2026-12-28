@@ -1,5 +1,31 @@
 # Changelog
 
+## [3.0.0] - 2026-12-28
+
+TubeAudio deja de ser «un descargador con reproductor» y pasa a ser una suite completa: el descargador profesional de siempre, el gestor/organizador/USB, y un reproductor de música completo estilo Spotify/SoundCloud en Windows, macOS y Android.
+
+### Added
+- **Nueva pestaña «Reproductor»** (4ª, junto a Música · Formatear USB · Consola; en el móvil, desplegable abierto tras el reproductor):
+  - **Reproduciendo ahora** a pantalla completa: carátula grande (la incrustada en la canción: MP3, M4A, FLAC y Opus), fondo degradado con el color predominante de la portada —extraído con código propio en Python puro, sin dependencias nuevas pesadas: PNG decodificado con zlib y JPEG por sus coeficientes DC—, título/artista/álbum, distintivo de formato y bitrate estimado, barra de progreso táctil, y botones grandes de aleatorio, anterior, reproducir/pausar, siguiente y repetir (No / Todo / Una; el botón del mini-reproductor recorre los mismos tres estados).
+  - **Velocidad de reproducción** ×0.75–×1.5 con `playback_rate` de flet-audio (si un dispositivo no lo soporta, avisa una vez en la Consola y sigue a velocidad normal).
+  - **Mini-barra persistente abajo** en todas las pestañas mientras suena algo, con título, reproducir/pausar y siguiente; pulsarla lleva a la pestaña Reproductor (en PC).
+- **Letras sincronizadas (karaoke .lrc)**: detecta el .lrc junto a la canción (o el incrustado con marcas de tiempo), resalta la línea que suena en el color de acento y más grande, con auto-scroll, y pulsar un verso salta a ese segundo. Sin .lrc, botón para buscar la letra sincronizada en línea (LRCLIB) y guardarla junto a la canción.
+- **Playlists locales** en JSON persistente (mismo directorio de la v2.0.3, escritura atómica): crear, renombrar, borrar, añadir/quitar canciones, reproducir enteras o añadirlas a la cola, y guardar la cola actual como playlist.
+- **Cola de reproducción editable**: «Reproducir siguiente» y «Añadir a la cola» desde la biblioteca, el explorador y las playlists; vista de la cola con subir/bajar/quitar y vaciar.
+- **Marcadores por canción** (estilo SoundCloud privado): «＋ Marcador» en cualquier segundo con nota corta; aparecen listados bajo el reproductor y saltan a ese segundo con un toque. Guardados en `bookmarks.json`.
+- **Sleep Timer con fundido real**: 15/30/45/60 min o «al acabar esta canción»; el volumen baja en rampa durante los últimos 15 segundos antes de pausar y se restaura después.
+- **Radio / Mix local**: cola automática que prioriza favoritas y canciones que llevan mucho sin escucharse (o nunca).
+- **«Tu Wrapped» en cualquier momento**: cada escucha de más de 30 s (o completada) se anota en `stats.json`; el panel muestra Top 10 canciones, Top 5 artistas, minutos totales y descargas totales.
+- **Explorador** dentro de la pestaña: buscador local instantáneo por título/artista/álbum y filtros Todas, ♥ Favoritas, Playlists, Recientes, Más escuchadas y Por artista, con corazón en cada fila y en el Reproduciendo ahora.
+- Arquitectura modular nueva: `library_store.py` (playlists/marcadores/estadísticas), `lrc.py` (letras) y `cover_art.py` (carátulas y color), con la persistencia atómica de siempre.
+
+### Fixed
+- **Blindaje total de ffmpeg/ffprobe (el error «Unable to embed using ffprobe & ffmpeg; ffprobe not found» al descargar un .m4a en Windows)**: yt-dlp incrusta carátula y metadatos con ffprobe, y la app no lo buscaba en ningún sitio —el zip auto-descargado de Windows lo traía y la extracción lo tiraba, y en macOS la fuente ni lo incluía (y su endpoint «getrelease» ha muerto con un 410)—.
+  - Los builds de Windows y macOS **empaquetan ffmpeg Y ffprobe** en `src/bin/` (BtbN en Windows; ffbinaries-prebuilt 6.1 en macOS), y el workflow **falla si alguno de los dos no quedó dentro del artefacto**.
+  - Helper único `get_ffmpeg_dir()`: carpeta empaquetada (`sys._MEIPASS`, `bin/` del bundle, junto al ejecutable), caché de la app o PATH; se pasa como `ffmpeg_location` a yt-dlp y a todo el postprocesado propio (conversión, recortes, fundidos, normalización). La auto-descarga de respaldo ahora baja la pareja completa.
+  - **Degradación elegante**: si falta ffprobe, la descarga ya no se marca fallida: se apaga el incrustado de ffmpeg, el archivo se conserva, las etiquetas y la carátula se escriben con el respaldo interno (**mutagen**, Python puro: MP3, M4A, FLAC y Opus) y la Consola avisa con un mensaje claro.
+  - De regalo: la biblioteca ahora también lee las etiquetas de FLAC y Opus (antes solo MP3/M4A), y las carátulas incrustadas en Opus se extraen para la vista del reproductor.
+
 ## [2.0.3] - 2026-12-28
 
 ### Fixed
