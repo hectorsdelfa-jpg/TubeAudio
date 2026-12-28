@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.6.4] - 2026-12-28
+
+### Added
+- Firma fija del APK de Android: el workflow refirma el APK con apksigner usando un keystore fijo guardado en GitHub Secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD), de modo que todas las releases comparten la misma firma y Android permite actualizar encima sin desinstalar. Si los Secrets no están configurados, el paso se salta y la build sigue como antes.
+- Botón «Copiar enlace de descarga» en el diálogo de actualización de Android, para pegar el enlace en Chrome cuando el navegador se queda al 100% (Flet 0.28.3 no permite elegir la app que abre un enlace).
+- Limpieza automática al arrancar (Android) de los APK temporales de actualización en la caché interna, y aviso en el diálogo para borrar el APK anterior de la carpeta Descargas.
+
+### Fixed
+- Android: la carpeta de descargas por defecto pasa a ser la carpeta de datos de la app, porque el almacenamiento compartido (/storage/emulated/0/Music) está bloqueado por Scoped Storage y fallaba con [Errno 1] Operation not permitted. Si la carpeta guardada no acepta escritura, la app se pasa sola a la interna (con archivo de prueba) y guarda el cambio; los errores de permisos al descargar muestran un aviso claro para pulsar «Cambiar carpeta». Sin cambios en Windows/macOS.
+
 ## [1.6.3] - 2026-12-28
 
 ### Added
