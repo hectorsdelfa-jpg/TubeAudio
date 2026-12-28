@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.2] - 2026-12-28
+
+### Fixed
+- Android: franja roja «Audio must have either "src" or "src_base64" specified» al arrancar. El control Audio ya no se crea ni se añade a page.overlay al abrir la app: nace solo cuando pulsas Play, ya con su archivo o URL puestos, y se retira y libera al terminar la cola, al acabar una vista previa o si algo falla (con un aviso normal en el registro, nunca una franja roja).
+- Auditoría completa de la interfaz en Flet 0.28.3: desplegables con valores siempre dentro de sus opciones (el límite de velocidad guardado se ajusta a las opciones válidas, también al restaurar una copia), miniaturas solo con URL real, y creación de carpetas de datos protegida ante errores de permisos.
+
 ## [2.0.1] - 2026-12-28
 
 ### Fixed

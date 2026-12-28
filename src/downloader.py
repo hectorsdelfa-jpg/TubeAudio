@@ -884,11 +884,25 @@ def save_cookies_path(path: str) -> None:
     _save_settings(data)
 
 
+# Opciones del desplegable «Límite de velocidad» de la interfaz.
+RATE_LIMIT_CHOICES = (0, 256, 512, 1024, 2048, 4096)
+
+
 def load_rate_limit_kbps() -> int:
-    """Límite de velocidad de descarga en KB/s (0 = sin límite)."""
+    """Límite de velocidad de descarga en KB/s (0 = sin límite).
+
+    El valor guardado se ajusta siempre a una de las opciones del
+    desplegable: un Dropdown de Flet cuyo value no coincide con
+    ninguna opción es un error latente en Flutter (podía pasar al
+    restaurar una copia de seguridad con otro valor).
+    """
     value = _load_settings().get("rate_limit_kbps")
-    if isinstance(value, int) and 0 <= value <= 102400:
-        return value
+    if isinstance(value, int) and value >= 0:
+        if value in RATE_LIMIT_CHOICES:
+            return value
+        return min(
+            RATE_LIMIT_CHOICES, key=lambda c: abs(c - value)
+        )
     return 0
 
 
@@ -2611,7 +2625,12 @@ def sync_library_to_usb(folder, target_dir) -> tuple[int, int, int]:
     (copiadas, saltadas, fallos).
     """
     target = Path(target_dir)
-    target.mkdir(parents=True, exist_ok=True)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DownloadError(
+            f"No se pudo crear la carpeta de destino {target}: {exc}"
+        ) from exc
     copied = skipped = failed = 0
     for entry in scan_library(folder):
         source = Path(entry["path"])

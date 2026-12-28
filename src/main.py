@@ -92,21 +92,32 @@ class _NullAudioPlayer:
     def seek(self, _position_milliseconds: int) -> None:
         pass
 
+    def release(self) -> None:
+        pass
 
-def _create_audio_player():
-    """Crea el control de audio del paquete oficial flet-audio.
 
-    El Audio del núcleo de Flet está obsoleto y su parte nativa vive
-    en flet-audio: sin esa dependencia, el APK se compila sin el
-    control y Android pinta la franja roja «Unknown control: audio»
-    (pasó en la v2.0.0). Si el paquete fallara, se devuelve el
-    sustituto inofensivo: el reproductor queda desactivado pero la
-    app arranca y funciona igual.
+def _create_audio_player(src: str):
+    """Crea el control de audio de flet-audio CON una fuente válida.
+
+    Dos lecciones de Android, aprendidas a franjas rojas:
+    - Sin el paquete flet-audio en las dependencias, el APK se
+      compila sin la parte nativa y sale «Unknown control: audio»
+      (v2.0.0).
+    - La parte nativa (audioplayers) exige src o src_base64 desde
+      el primer momento: un Audio con src="" en page.overlay pinta
+      «Audio must have either "src" or "src_base64" specified»
+      (v2.0.1). Por eso el control SOLO se crea cuando hay algo
+      real que reproducir, nunca al arrancar la app.
+
+    Si el paquete fallara, se devuelve el sustituto inofensivo:
+    el reproductor queda desactivado pero la app funciona igual.
     """
+    if not src:
+        return _NullAudioPlayer()
     try:
         import flet_audio
 
-        return flet_audio.Audio(src="", autoplay=False, volume=1.0)
+        return flet_audio.Audio(src=src, autoplay=False, volume=1.0)
     except Exception:
         return _NullAudioPlayer()
 
@@ -2549,9 +2560,62 @@ def _build_ui(page: ft.Page) -> None:
         "shuffle": False, "loop": False, "sleep_deadline": None,
         "preview_token": 0,
     }
-    audio_player = _create_audio_player()
-    if not isinstance(audio_player, _NullAudioPlayer):
-        page.overlay.append(audio_player)
+    # El control Audio NO se crea al arrancar: nace con la primera
+    # reproducción (con su src ya puesto) y se retira de
+    # page.overlay al terminar o limpiar, para que en Android nunca
+    # exista un Audio sin fuente válida (franja roja de la v2.0.1).
+    player_holder: dict = {"control": None}
+
+    def _release_player() -> None:
+        """Retira el control Audio del overlay y lo libera."""
+        control = player_holder["control"]
+        player_holder["control"] = None
+        if control is None:
+            return
+        for method in ("pause", "release"):
+            try:
+                getattr(control, method)()
+            except Exception:
+                pass
+        try:
+            page.overlay.remove(control)
+        except Exception:
+            pass
+        player_state["playing"] = False
+        page.update()
+
+    def _ensure_player(src: str) -> bool:
+        """Deja un Audio válido en page.overlay sonando esa fuente.
+
+        Devuelve True si hay reproductor utilizable. Cualquier
+        fallo del plugin se convierte en un aviso normal en el
+        registro, jamás en una franja roja de Flutter.
+        """
+        if not src:
+            return False
+        control = player_holder["control"]
+        if control is not None:
+            try:
+                control.src = src
+                return True
+            except Exception:
+                _release_player()
+        control = _create_audio_player(src)
+        if isinstance(control, _NullAudioPlayer):
+            log("⚠️ El reproductor no está disponible en este "
+                "dispositivo.")
+            return False
+        control.on_state_changed = _on_player_state
+        control.on_position_changed = _on_player_position
+        control.on_duration_changed = _on_player_duration
+        try:
+            control.volume = (player_volume.value or 0) / 100
+        except Exception:
+            pass
+        player_holder["control"] = control
+        page.overlay.append(control)
+        page.update()
+        return True
 
     player_title = ft.Text(
         "Sin reproducción", size=13, weight=ft.FontWeight.BOLD
@@ -2613,11 +2677,15 @@ def _build_ui(page: ft.Page) -> None:
         page.update()
 
     def _play_current() -> None:
+        control = player_holder["control"]
+        if control is None:
+            return
         try:
-            audio_player.play()
+            control.play()
             player_state["playing"] = True
         except Exception:
-            pass
+            log("⚠️ El reproductor no pudo reproducir eso.")
+            _release_player()
         _player_refresh()
 
     def play_library_file(path: str) -> None:
@@ -2635,8 +2703,8 @@ def _build_ui(page: ft.Page) -> None:
         player_state["title"] = (
             tags.get("title") or Path(path).stem
         )
-        audio_player.src = path
-        page.update()
+        if not _ensure_player(path):
+            return
         _play_current()
 
     def _play_queue_at(index: int) -> None:
@@ -2663,7 +2731,10 @@ def _build_ui(page: ft.Page) -> None:
             if player_state["loop"] or not auto:
                 _play_queue_at(0)
             else:
+                # Fin de la cola: se limpia el reproductor para
+                # no dejar ningún Audio parado en el overlay.
                 player_state["playing"] = False
+                _release_player()
                 _player_refresh()
             return
         _play_queue_at(next_index)
@@ -2672,19 +2743,32 @@ def _build_ui(page: ft.Page) -> None:
         _play_queue_at(player_state["index"] - 1)
 
     def _toggle_play(_event=None) -> None:
+        control = player_holder["control"]
         if player_state["playing"]:
-            try:
-                audio_player.pause()
-            except Exception:
-                pass
+            if control is not None:
+                try:
+                    control.pause()
+                except Exception:
+                    pass
             player_state["playing"] = False
             _player_refresh()
-        elif player_state["current"] or player_state["stream"]:
-            try:
-                audio_player.resume()
-                player_state["playing"] = True
-            except Exception:
+        elif player_state["current"]:
+            if control is not None:
+                try:
+                    control.resume()
+                    player_state["playing"] = True
+                except Exception:
+                    _play_current()
+            elif _ensure_player(player_state["current"]):
                 _play_current()
+            _player_refresh()
+        elif player_state["stream"]:
+            if control is not None:
+                try:
+                    control.resume()
+                    player_state["playing"] = True
+                except Exception:
+                    pass
             _player_refresh()
 
     player_play_button.on_click = _toggle_play
@@ -2701,11 +2785,12 @@ def _build_ui(page: ft.Page) -> None:
             if not player_state["stream"]:
                 _next_track(auto=True)
                 return
+            # La vista previa terminó sola: se limpia el control.
+            player_state["stream"] = False
+            _release_player()
         elif "paused" in state_value or "stopped" in state_value:
             player_state["playing"] = False
         _player_refresh()
-
-    audio_player.on_state_changed = _on_player_state
 
     def _on_player_position(event) -> None:
         position = getattr(event, "position", 0) or 0
@@ -2719,30 +2804,34 @@ def _build_ui(page: ft.Page) -> None:
         )
         page.update()
 
-    audio_player.on_position_changed = _on_player_position
-
     def _on_player_duration(event) -> None:
         player_state["duration_ms"] = (
             getattr(event, "duration", 0) or 0
         )
         page.update()
 
-    audio_player.on_duration_changed = _on_player_duration
-
     def _on_seek_end(_event) -> None:
+        control = player_holder["control"]
         duration = player_state["duration_ms"]
-        if duration:
+        if duration and control is not None:
             try:
-                audio_player.seek(
+                control.seek(
                     int(duration * (player_slider.value or 0) / 1000)
                 )
             except Exception:
                 pass
 
     player_slider.on_change_end = _on_seek_end
-    player_volume.on_change = lambda e: setattr(
-        audio_player, "volume", (e.control.value or 0) / 100
-    )
+
+    def _on_volume_change(event) -> None:
+        control = player_holder["control"]
+        if control is not None:
+            try:
+                control.volume = (event.control.value or 0) / 100
+            except Exception:
+                pass
+
+    player_volume.on_change = _on_volume_change
 
     def _toggle_shuffle(_event=None) -> None:
         player_state["shuffle"] = not player_state["shuffle"]
@@ -2777,10 +2866,12 @@ def _build_ui(page: ft.Page) -> None:
             if deadline and time.time() >= deadline:
                 player_state["sleep_deadline"] = None
                 sleep_dropdown.value = "0"
-                try:
-                    audio_player.pause()
-                except Exception:
-                    pass
+                control = player_holder["control"]
+                if control is not None:
+                    try:
+                        control.pause()
+                    except Exception:
+                        pass
                 player_state["playing"] = False
                 log("🌙 Temporizador cumplido: reproducción "
                     "detenida.")
@@ -2804,18 +2895,16 @@ def _build_ui(page: ft.Page) -> None:
             player_state["title"] = (
                 f"Vista previa: {item['title']}"
             )
-            audio_player.src = stream_url
-            page.update()
+            if not _ensure_player(stream_url):
+                player_state["stream"] = False
+                return
             _play_current()
 
             def stop_preview() -> None:
                 if player_state["preview_token"] == token \
                         and player_state["stream"]:
-                    try:
-                        audio_player.pause()
-                    except Exception:
-                        pass
-                    player_state["playing"] = False
+                    player_state["stream"] = False
+                    _release_player()
                     log("⏱ Vista previa de 30 segundos "
                         "terminada. Descarga la canción para "
                         "escucharla entera.")
