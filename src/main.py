@@ -77,15 +77,21 @@ def _build_ui(page: ft.Page) -> None:
         ANDROID_QUALITY_MAX,
         DEFAULT_ANDROID_QUALITY,
         DownloadError,
+        append_history,
         classify_youtube_url,
         download,
+        find_duplicate_groups,
         format_duration,
+        format_size,
         get_output_dir,
         is_android,
         is_android_internal_folder,
+        library_stats,
         load_audio_format,
         load_auto_update,
+        load_clean_remove_feat,
         load_cookies_path,
+        load_favorites,
         load_fade_seconds,
         load_finish_action,
         load_mp3_bitrate,
@@ -101,8 +107,17 @@ def _build_ui(page: ft.Page) -> None:
         load_remove_non_music,
         load_skip_downloaded,
         open_output_folder,
+        read_audio_tags,
         reorganize_folder,
         save_audio_format,
+        save_clean_remove_feat,
+        save_favorites,
+        scan_library,
+        search_history,
+        sync_library_to_usb,
+        toggle_favorite,
+        write_audio_tags,
+        write_m3u8,
         save_auto_update,
         save_cookies_path,
         convert_audio_file,
@@ -514,6 +529,18 @@ def _build_ui(page: ft.Page) -> None:
                 _play_done_sound()
             elif action == "folder":
                 open_output_folder(state["folder"])
+        # La biblioteca y el historial se ponen al día solos, y
+        # la lista .m3u8 de la carpeta se regenera (Bloque 3).
+        refresh_library()
+        refresh_history()
+
+        def _auto_m3u8() -> None:
+            try:
+                write_m3u8(state["folder"])
+            except Exception:
+                pass
+
+        threading.Thread(target=_auto_m3u8, daemon=True).start()
         page.update()
 
     def _process_queue_item(item: dict) -> None:
@@ -549,6 +576,17 @@ def _build_ui(page: ft.Page) -> None:
                 item["status"] = "error"
                 item["error"] = str(exc)
                 log(f"Error: {exc}")
+                try:
+                    append_history([{
+                        "date": time.strftime("%Y-%m-%d %H:%M"),
+                        "title": item["title"],
+                        "url": item["url"],
+                        "format": "",
+                        "status": "error",
+                        "error": str(exc),
+                    }])
+                except Exception:
+                    pass
             refresh_queue_ui()
             return
         except Exception as exc:  # red de seguridad de la UI
@@ -1130,6 +1168,15 @@ def _build_ui(page: ft.Page) -> None:
         on_change=on_skip_downloaded_change,
     )
 
+    def on_clean_feat_change(_event) -> None:
+        save_clean_remove_feat(bool(clean_feat_switch.value))
+
+    clean_feat_switch = ft.Switch(
+        label="Quitar «feat.» y «ft.» de los títulos",
+        value=load_clean_remove_feat(),
+        on_change=on_clean_feat_change,
+    )
+
     # Perfiles rápidos de audio (Bloque 2): un toque y quedan
     # aplicados formato, bitrate y volumen.
     def apply_profile(name: str) -> None:
@@ -1462,6 +1509,12 @@ def _build_ui(page: ft.Page) -> None:
         value=False,
     )
 
+    # Sincronizar biblioteca → USB (Bloque 3): copia solo lo nuevo.
+    usb_sync_library_button = ft.ElevatedButton(
+        "Sincronizar biblioteca con el USB",
+        icon=ft.Icons.SYNC,
+    )
+
     usb_confirm_text = ft.Text("")
     usb_cancel_button = ft.TextButton("Cancelar")
     usb_yes_button = ft.ElevatedButton(
@@ -1548,6 +1601,37 @@ def _build_ui(page: ft.Page) -> None:
 
     usb_format_button.on_click = ask_format_confirmation
 
+    def run_usb_library_sync(_event) -> None:
+        letter = usb_dropdown.value
+        if not letter:
+            usb_status.value = "Elige primero un USB de la lista."
+            page.update()
+            return
+        usb_sync_library_button.disabled = True
+        usb_status.value = "Sincronizando la biblioteca con el USB…"
+        page.update()
+
+        def worker() -> None:
+            try:
+                copied, skipped, failed = sync_library_to_usb(
+                    state["folder"], f"{letter}:\\"
+                )
+                usb_status.value = (
+                    f"Sincronización terminada: {copied} nuevas "
+                    f"copiadas, {skipped} ya estaban, "
+                    f"{failed} con error."
+                )
+            except Exception as exc:
+                usb_status.value = (
+                    f"No se pudo sincronizar: {exc}"
+                )
+            usb_sync_library_button.disabled = False
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    usb_sync_library_button.on_click = run_usb_library_sync
+
     def run_format_confirmed(_event) -> None:
         close_usb_dialog()
         drive = usb_drives["by_letter"].get(usb_dropdown.value or "")
@@ -1633,6 +1717,11 @@ def _build_ui(page: ft.Page) -> None:
                      "MP3 192 y con nombres limpios para el coche. "
                      "Las playlists crean su propia carpeta con las "
                      "pistas numeradas (01, 02, 03…)."),
+                ft.Divider(),
+                ft.Row([usb_sync_library_button]),
+                hint("O copia tu biblioteca de golpe: solo las "
+                     "canciones que no estén ya en el USB, con "
+                     "nombres seguros para FAT32."),
             ],
             spacing=12,
             scroll=ft.ScrollMode.AUTO,
@@ -1974,6 +2063,381 @@ def _build_ui(page: ft.Page) -> None:
         padding=14,
     )
 
+    # ------------------------------------------------------------------
+    # Biblioteca e historial (Bloque 3): lista de canciones de la
+    # carpeta con favoritos, editor de etiquetas, duplicados,
+    # estadísticas, .m3u8 e historial buscable.
+    # ------------------------------------------------------------------
+    library_column = ft.Column([], spacing=4)
+    library_stats_text = ft.Text("", size=12)
+    library_state: dict = {
+        "entries": [], "delete_path": None, "edit_path": None,
+    }
+    history_column = ft.Column([], spacing=4)
+    history_search_field = ft.TextField(
+        label="Buscar en el historial",
+        hint_text="Canción, fecha, formato…",
+        expand=True,
+    )
+    history_filter_dropdown = ft.Dropdown(
+        label="Estado",
+        value="",
+        width=160,
+        options=[
+            ft.dropdown.Option("", "Todas"),
+            ft.dropdown.Option("ok", "Descargadas"),
+            ft.dropdown.Option("error", "Fallidas"),
+        ],
+    )
+
+    edit_title_field = ft.TextField(label="Título")
+    edit_artist_field = ft.TextField(label="Artista")
+    edit_album_field = ft.TextField(label="Álbum")
+    edit_year_field = ft.TextField(label="Año")
+    edit_genre_field = ft.TextField(label="Género")
+    edit_bpm_field = ft.TextField(label="BPM")
+    edit_dialog = ft.AlertDialog(
+        title=ft.Text("Editar etiquetas"),
+        content=ft.Column(
+            [
+                edit_title_field, edit_artist_field, edit_album_field,
+                ft.Row([edit_year_field, edit_bpm_field]),
+                edit_genre_field,
+            ],
+            tight=True, width=340,
+        ),
+        actions=[
+            ft.TextButton("Cancelar"),
+            ft.TextButton("Guardar"),
+        ],
+    )
+    delete_text = ft.Text("")
+    delete_dialog = ft.AlertDialog(
+        title=ft.Text("Borrar del disco"),
+        content=delete_text,
+        actions=[
+            ft.TextButton("Cancelar"),
+            ft.TextButton("Borrar"),
+        ],
+    )
+    duplicates_column = ft.Column(
+        [], spacing=6, scroll=ft.ScrollMode.AUTO, height=320, width=360
+    )
+    duplicates_dialog = ft.AlertDialog(
+        title=ft.Text("Canciones duplicadas"),
+        content=duplicates_column,
+        actions=[ft.TextButton("Cerrar")],
+    )
+    for dialog in (edit_dialog, delete_dialog, duplicates_dialog):
+        dialog.actions[0].on_click = (
+            lambda _e, d=dialog: page.close(d)
+        )
+    edit_dialog.actions[1].on_click = lambda _e: _save_edit_tags()
+    delete_dialog.actions[1].on_click = lambda _e: _confirm_delete()
+
+    def refresh_library() -> None:
+        def worker() -> None:
+            entries = scan_library(state["folder"])
+            library_state["entries"] = entries
+            favorites = set(load_favorites())
+            stats = library_stats(state["folder"])
+            rows = []
+            for entry in entries[:60]:
+                path = entry["path"]
+                subtitle = entry["artist"] or "Artista desconocido"
+                subtitle += f" · {format_size(entry['size'])}"
+                rows.append(ft.Row(
+                    [
+                        ft.IconButton(
+                            ft.Icons.STAR
+                            if path in favorites
+                            else ft.Icons.STAR_BORDER,
+                            icon_size=19,
+                            tooltip="Favorito",
+                            on_click=lambda _e, p=path:
+                                _toggle_fav(p),
+                        ),
+                        ft.Column(
+                            [
+                                ft.Text(entry["title"], size=13),
+                                ft.Text(subtitle, size=11),
+                            ],
+                            expand=True, spacing=0,
+                        ),
+                        ft.IconButton(
+                            ft.Icons.EDIT, icon_size=17,
+                            tooltip="Editar etiquetas",
+                            on_click=lambda _e, p=path:
+                                _open_edit_tags(p),
+                        ),
+                        ft.IconButton(
+                            ft.Icons.FOLDER_OPEN, icon_size=17,
+                            tooltip="Abrir su carpeta",
+                            on_click=lambda _e, p=path:
+                                _open_file_folder(p),
+                        ),
+                        ft.IconButton(
+                            ft.Icons.DELETE_OUTLINE, icon_size=17,
+                            tooltip="Borrar del disco",
+                            on_click=lambda _e, p=path:
+                                _ask_delete(p),
+                        ),
+                    ],
+                    spacing=0,
+                ))
+            if len(entries) > 60:
+                rows.append(ft.Text(
+                    f"…y {len(entries) - 60} más (se muestran "
+                    "las 60 primeras).", size=11,
+                ))
+            library_column.controls = rows
+            duration_text = (
+                format_duration(stats["total_duration"])
+                if stats["total_duration"]
+                else "—"
+            )
+            top = ", ".join(
+                f"{name} ({n})"
+                for name, n in stats["top_artists"][:3]
+            )
+            library_stats_text.value = (
+                f"{stats['count']} canciones · "
+                f"{format_size(stats['total_size'])} · "
+                f"duración total {duration_text}"
+                + (f" · Top: {top}" if top else "")
+            )
+            if not entries:
+                library_stats_text.value = (
+                    "Todavía no hay canciones en la carpeta."
+                )
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_fav(path: str) -> None:
+        toggle_favorite(path)
+        refresh_library()
+
+    def _open_file_folder(path: str) -> None:
+        try:
+            open_output_folder(str(Path(path).parent))
+        except Exception:
+            log("En el móvil, abre tu carpeta de música desde "
+                "el reproductor o el explorador de archivos.")
+
+    def _ask_delete(path: str) -> None:
+        library_state["delete_path"] = path
+        delete_text.value = (
+            f"Se borrará «{Path(path).name}» del disco. "
+            "No se puede deshacer."
+        )
+        page.open(delete_dialog)
+        page.update()
+
+    def _confirm_delete() -> None:
+        page.close(delete_dialog)
+        path = library_state.get("delete_path")
+        if path:
+            try:
+                Path(path).unlink()
+                log(f"🗑 Borrada: {Path(path).name}")
+                favorites = load_favorites()
+                if path in favorites:
+                    favorites.remove(path)
+                    save_favorites(favorites)
+            except OSError as exc:
+                log(f"⚠️ No se pudo borrar: {exc}")
+        refresh_library()
+        page.update()
+
+    def _open_edit_tags(path: str) -> None:
+        if Path(path).suffix.lower() != ".mp3":
+            log("✏️ Solo se pueden editar las etiquetas de "
+                "archivos MP3; convierte este con el conversor "
+                "de Opciones si lo necesitas en MP3.")
+            return
+        tags = read_audio_tags(path)
+        library_state["edit_path"] = path
+        edit_title_field.value = tags.get("title", "")
+        edit_artist_field.value = tags.get("artist", "")
+        edit_album_field.value = tags.get("album", "")
+        edit_year_field.value = tags.get("year", "")
+        edit_genre_field.value = tags.get("genre", "")
+        edit_bpm_field.value = (
+            str(tags["bpm"]) if tags.get("bpm") else ""
+        )
+        page.open(edit_dialog)
+        page.update()
+
+    def _save_edit_tags() -> None:
+        page.close(edit_dialog)
+        path = library_state.get("edit_path")
+        if not path:
+            return
+        tags = {
+            "title": edit_title_field.value or "",
+            "artist": edit_artist_field.value or "",
+            "album": edit_album_field.value or "",
+            "year": edit_year_field.value or "",
+            "genre": edit_genre_field.value or "",
+            "bpm": edit_bpm_field.value or "",
+        }
+
+        def worker() -> None:
+            try:
+                write_audio_tags(path, tags)
+                log(f"✏️ Etiquetas guardadas: {Path(path).name}")
+            except Exception as exc:
+                log(f"⚠️ No se pudieron guardar las etiquetas: "
+                    f"{exc}")
+            refresh_library()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_duplicates() -> None:
+        def worker() -> None:
+            groups = find_duplicate_groups(
+                scan_library(state["folder"])
+            )
+            controls = []
+            if not groups:
+                controls.append(ft.Text(
+                    "No hay duplicados: cada título+artista "
+                    "aparece una sola vez. 🎉"
+                ))
+            for group in groups:
+                first = group[0]
+                controls.append(ft.Text(
+                    f"{first['title']} — "
+                    f"{first['artist'] or 'sin artista'}",
+                    size=13, weight=ft.FontWeight.BOLD,
+                ))
+                for entry in group:
+                    controls.append(ft.Row([
+                        ft.Text(
+                            f"{entry['name']} "
+                            f"({format_size(entry['size'])})",
+                            size=11, expand=True,
+                        ),
+                        ft.TextButton(
+                            "Borrar",
+                            on_click=lambda _e, p=entry["path"]:
+                                _delete_duplicate(p),
+                        ),
+                    ]))
+            duplicates_column.controls = controls
+            page.open(duplicates_dialog)
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _delete_duplicate(path: str) -> None:
+        try:
+            Path(path).unlink()
+            log(f"🗑 Copia duplicada borrada: {Path(path).name}")
+        except OSError as exc:
+            log(f"⚠️ No se pudo borrar la copia: {exc}")
+        page.close(duplicates_dialog)
+        refresh_library()
+        _show_duplicates()
+
+    def _generate_m3u8() -> None:
+        def worker() -> None:
+            try:
+                target = write_m3u8(state["folder"])
+                log(f"🎼 Lista creada: {target.name} "
+                    "(para VLC o la radio del coche).")
+            except Exception as exc:
+                log(f"⚠️ No se pudo crear la lista .m3u8: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_history() -> None:
+        entries = search_history(
+            history_search_field.value or "",
+            history_filter_dropdown.value or "",
+        )
+        rows = []
+        for entry in entries[:40]:
+            if entry.get("status") == "ok":
+                text = (
+                    f"✅ {entry.get('title', '')} · "
+                    f"{entry.get('date', '')} · "
+                    f"{entry.get('format', '')}"
+                )
+            else:
+                text = (
+                    f"✗ {entry.get('title', '')} · "
+                    f"{entry.get('date', '')} · "
+                    f"{entry.get('error', '')[:60]}"
+                )
+            rows.append(ft.Text(text, size=11))
+        if not rows:
+            rows.append(ft.Text(
+                "Sin resultados en el historial.", size=11
+            ))
+        history_column.controls = rows
+        page.update()
+
+    history_search_field.on_submit = lambda _e: refresh_history()
+    history_filter_dropdown.on_change = lambda _e: refresh_history()
+
+    library_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Row([
+                    ft.Icon(ft.Icons.LIBRARY_MUSIC, color=GREEN),
+                    ft.Text("Biblioteca", size=16,
+                            weight=ft.FontWeight.BOLD),
+                ]),
+                library_stats_text,
+                ft.Row([
+                    ft.TextButton(
+                        "Actualizar",
+                        icon=ft.Icons.REFRESH,
+                        on_click=lambda _e: refresh_library(),
+                    ),
+                    ft.TextButton(
+                        "Buscar duplicados",
+                        icon=ft.Icons.CONTENT_COPY,
+                        on_click=lambda _e: _show_duplicates(),
+                    ),
+                    ft.TextButton(
+                        "Crear lista .m3u8",
+                        icon=ft.Icons.PLAYLIST_PLAY,
+                        on_click=lambda _e: _generate_m3u8(),
+                    ),
+                ], wrap=True),
+                library_column,
+            ],
+            spacing=8,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=14,
+    )
+
+    history_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Row([
+                    ft.Icon(ft.Icons.HISTORY, color=GREEN),
+                    ft.Text("Historial de descargas", size=16,
+                            weight=ft.FontWeight.BOLD),
+                ]),
+                ft.Row([history_search_field,
+                        history_filter_dropdown]),
+                history_column,
+            ],
+            spacing=8,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=14,
+    )
+
     # Controles de Opciones del Bloque 1: límite de velocidad,
     # solo Wi-Fi (móvil) y acción al terminar (PC).
     rate_dropdown = ft.Dropdown(
@@ -2023,6 +2487,11 @@ def _build_ui(page: ft.Page) -> None:
             hint("Al descargar una playlist, las canciones que ya "
                  "están en tu carpeta se saltan: ideal para poner "
                  "una lista al día sin bajarlo todo otra vez."),
+            ft.Row([clean_feat_switch]),
+            hint("El limpiador de títulos ya quita la basura "
+                 "típica (Official Video, [Lyrics], (4K)…); con "
+                 "esto también quita las colaboraciones «feat.» "
+                 "y «ft.» de los nombres."),
             organize_dropdown,
             hint("Las descargas nuevas se guardarán ya ordenadas "
                  "en subcarpetas, según los datos de cada canción."),
@@ -2123,6 +2592,8 @@ def _build_ui(page: ft.Page) -> None:
                 ],
             ),
             queue_card,
+            library_card,
+            history_card,
             step_card(
                 4, ft.Icons.FOLDER, "Dónde va la música",
                 [
@@ -2305,6 +2776,10 @@ def _build_ui(page: ft.Page) -> None:
     # Vigilante del programador de descargas (solo PC).
     if not android_ui:
         threading.Thread(target=_scheduler_loop, daemon=True).start()
+
+    # Biblioteca e historial iniciales (Bloque 3).
+    refresh_library()
+    refresh_history()
 
 
 def main(page: ft.Page) -> None:
