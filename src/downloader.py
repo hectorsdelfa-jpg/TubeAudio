@@ -20,8 +20,10 @@ no esté instalado. La construcción de opciones no necesita red ni yt-dlp.
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -114,6 +116,35 @@ class DownloadResult:
     # Nota lista para mostrar en la UI cuando algo no fue lo estándar
     # (p. ej. el aviso del formato original en Android).
     format_note: str = ""
+    # Canciones que fallaron en una playlist (descarga por canción):
+    # [{"title": ..., "url": ..., "error": ...}] con el error exacto.
+    failures: list[dict] = field(default_factory=list)
+
+
+# Clientes de reproducción alternativos ante bloqueos de YouTube
+# («Sign in to confirm you're not a bot», HTTP 403/429): tras el
+# intento por defecto se prueban estos, en este orden.
+PLAYER_CLIENT_FALLBACKS: list[list[str]] = [
+    ["android", "web"],
+    ["ios", "mweb"],
+    ["tv_embedded"],
+]
+
+_BLOCK_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "http error 403",
+    "http error 429",
+    "error 403",
+    "error 429",
+    "too many requests",
+)
+
+
+def _is_block_error(exc: BaseException) -> bool:
+    """True si el error huele a bloqueo de YouTube (bot, 403, 429)."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _BLOCK_MARKERS)
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +837,18 @@ def save_skip_downloaded(enabled: bool) -> None:
     _save_bool_setting("skip_downloaded", enabled)
 
 
+def load_cookies_path() -> str:
+    """Ruta del cookies.txt elegido por el usuario (o cadena vacía)."""
+    value = _load_settings().get("cookies_path")
+    return value if isinstance(value, str) else ""
+
+
+def save_cookies_path(path: str) -> None:
+    data = _load_settings()
+    data["cookies_path"] = (path or "").strip()
+    _save_settings(data)
+
+
 def archive_path() -> Path:
     """Ruta del archivo de control de descargas (junto a settings)."""
     return _SETTINGS_PATH.parent / "archive.txt"
@@ -1168,6 +1211,7 @@ def build_ydl_opts(
     download_archive: str | None = None,
     outtmpl_override: str | None = None,
     restrict_filenames: bool = False,
+    cookies_file: str | None = None,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -1191,7 +1235,19 @@ def build_ydl_opts(
         "noplaylist": not download_playlist,
         "quiet": True,
         "no_warnings": True,
+        # Blindaje v2.0: reintentos en todos los frentes y un respiro
+        # entre peticiones para no provocar bloqueos de YouTube.
+        "retries": 5,
+        "fragment_retries": 5,
+        "file_access_retries": 3,
+        "sleep_interval_requests": 1,
     }
+    if download_playlist:
+        # Respiro aleatorio entre canciones de una playlist.
+        opts["sleep_interval"] = 1
+        opts["max_sleep_interval"] = 3
+    if cookies_file:
+        opts["cookiefile"] = str(cookies_file)
     if download_archive:
         opts["download_archive"] = str(download_archive)
     if restrict_filenames:
@@ -1495,6 +1551,11 @@ def download(
     archive = (
         str(archive_path()) if (skip_dl and download_playlist) else None
     )
+    # Cookies opcionales (Opciones → cookies.txt): si el archivo ya no
+    # existe, se ignora en silencio y la descarga sigue sin cookies.
+    cookies_file = load_cookies_path() or None
+    if cookies_file and not Path(cookies_file).is_file():
+        cookies_file = None
 
     # Destino USB (solo Windows, modo coche): MP3 192, nombres
     # seguros y, en playlists, subcarpeta con las pistas numeradas.
@@ -1577,15 +1638,124 @@ def download(
         download_archive=archive,
         outtmpl_override=outtmpl_override,
         restrict_filenames=restrict_names,
+        cookies_file=cookies_file,
     )
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(clean_url, download=True)
-    except Exception as exc:  # yt-dlp lanza varios tipos; se normaliza aquí
-        if is_android() and _is_write_permission_error(exc):
-            raise DownloadError(ANDROID_WRITE_ERROR_MESSAGE) from exc
-        raise DownloadError(f"No se pudo completar la descarga: {exc}") from exc
+    def _run_once(run_opts: dict, target_url: str):
+        with yt_dlp.YoutubeDL(run_opts) as ydl:
+            return ydl.extract_info(target_url, download=True)
+
+    def _run_with_fallback(run_opts: dict, target_url: str):
+        # Ante un bloqueo de YouTube (bot, 403, 429) se reintenta con
+        # los clientes de reproducción alternativos, en orden. Un
+        # error que no es de bloqueo se propaga al primer intento.
+        last_exc: Exception | None = None
+        for clients in [None, *PLAYER_CLIENT_FALLBACKS]:
+            attempt_opts = run_opts
+            if clients:
+                attempt_opts = dict(run_opts)
+                attempt_opts["extractor_args"] = {
+                    "youtube": {"player_client": clients}
+                }
+                if on_progress is not None:
+                    on_progress(
+                        "processing", None,
+                        "YouTube ha bloqueado el intento; "
+                        "probando otro método…",
+                    )
+            try:
+                return _run_once(attempt_opts, target_url)
+            except Exception as exc:
+                last_exc = exc
+                if not _is_block_error(exc):
+                    raise
+        raise last_exc if last_exc is not None else DownloadError(
+            "Descarga fallida."
+        )
+
+    failures: list[dict] = []
+    info = None
+    per_entry = False
+    if download_playlist and classify_youtube_url(raw_url) in (
+        "playlist",
+        "song_with_list",
+    ):
+        # Playlists canción a canción (blindaje v2.0): si una falla,
+        # las demás siguen y el fallo queda anotado con su error
+        # exacto para poder reintentar solo las fallidas. Cada
+        # canción se pide con playlist_items, así yt-dlp conserva el
+        # contexto de la lista (título, orden y archivo de ya
+        # descargadas). Si la lectura de la lista falla, se cae al
+        # modo de siempre (una sola llamada para toda la playlist).
+        flat_info = None
+        try:
+            with yt_dlp.YoutubeDL({
+                "extract_flat": True,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": False,
+            }) as ydl:
+                flat_info = ydl.extract_info(clean_url, download=False)
+        except Exception:
+            flat_info = None
+        flat_entries: list[dict] = []
+        if isinstance(flat_info, dict):
+            flat_entries = [
+                e for e in (flat_info.get("entries") or [])
+                if isinstance(e, dict)
+            ]
+        if flat_entries:
+            per_entry = True
+            total = len(flat_entries)
+            for index, entry in enumerate(flat_entries, start=1):
+                entry_title = (
+                    str(entry.get("title", "")) or f"pista {index}"
+                )
+                if on_progress is not None:
+                    on_progress(
+                        "processing", None,
+                        f"🎵 {index}/{total}: {entry_title}",
+                    )
+                entry_opts = dict(opts)
+                entry_opts["playlist_items"] = str(index)
+                try:
+                    _run_with_fallback(entry_opts, clean_url)
+                except Exception as exc:
+                    if is_android() and _is_write_permission_error(exc):
+                        raise DownloadError(
+                            ANDROID_WRITE_ERROR_MESSAGE
+                        ) from exc
+                    entry_url = str(entry.get("url") or "")
+                    if not entry_url and entry.get("id"):
+                        entry_url = (
+                            "https://www.youtube.com/watch?v="
+                            f"{entry['id']}"
+                        )
+                    failures.append({
+                        "title": entry_title,
+                        "url": entry_url,
+                        "error": str(exc),
+                    })
+                    if on_progress is not None:
+                        on_progress(
+                            "processing", None,
+                            f"⚠️ Falló «{entry_title}»: {exc}",
+                        )
+                if index < total:
+                    time.sleep(random.uniform(1.0, 3.0))
+            info = {
+                "title": str(flat_info.get("title", "")),
+                "entries": flat_entries,
+            }
+    if info is None:
+        try:
+            info = _run_with_fallback(opts, clean_url)
+        except Exception as exc:  # yt-dlp lanza varios tipos
+            if is_android() and _is_write_permission_error(exc):
+                raise DownloadError(ANDROID_WRITE_ERROR_MESSAGE) from exc
+            raise DownloadError(
+                f"No se pudo completar la descarga: {exc}"
+            ) from exc
 
     playlist_title = ""
     if isinstance(info, dict):
@@ -1602,8 +1772,10 @@ def download(
     else:
         playlist_count = None
 
-    # Respaldo: si el hook no anotó archivos, busca audios en la carpeta.
-    if not collected_files and out_dir.is_dir():
+    # Respaldo: si el hook no anotó archivos, busca audios en la
+    # carpeta. En modo por canción NO se usa: recogería archivos
+    # antiguos y los daría por descargados ahora.
+    if not collected_files and not per_entry and out_dir.is_dir():
         if convert_to_mp3:
             patterns = ["*.mp3"]
         elif not is_android() and fmt == "m4a":
@@ -1657,4 +1829,5 @@ def download(
         playlist_count=playlist_count,
         converted_to_mp3=convert_to_mp3,
         format_note=format_note,
+        failures=failures,
     )
