@@ -162,6 +162,33 @@ def _current_app_bundle() -> Path | None:
     return None
 
 
+def update_cache_dir() -> Path:
+    """Carpeta temporal interna para el APK de actualización."""
+    return Path(tempfile.gettempdir()) / "tubeaudio_updates"
+
+
+def cleanup_update_cache() -> None:
+    """
+    Borra los APK temporales que quedaran de actualizaciones
+    anteriores. En Android la actualización se sigue haciendo con el
+    navegador (Flet 0.28.3 no puede lanzar el instalador sobre un APK
+    en la caché interna: no hay puente con FileProvider), así que
+    esta carpeta es el punto donde una futura vía nativa descargaría;
+    mantenerla limpia evita que se acumule basura si algún día se usa.
+    Nunca lanza: cualquier fallo se ignora.
+    """
+    try:
+        folder = update_cache_dir()
+        if folder.is_dir():
+            for item in folder.glob("*.apk"):
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def can_self_update() -> bool:
     """
     True solo si la app empaquetada puede sustituirse a sí misma:
