@@ -82,6 +82,7 @@ def _build_ui(page: ft.Page) -> None:
         is_android_internal_folder,
         load_audio_format,
         load_auto_update,
+        load_cookies_path,
         load_normalize_audio,
         load_organize_mode,
         load_quality_mode,
@@ -92,6 +93,7 @@ def _build_ui(page: ft.Page) -> None:
         reorganize_folder,
         save_audio_format,
         save_auto_update,
+        save_cookies_path,
         save_normalize_audio,
         save_organize_mode,
         save_output_dir,
@@ -122,6 +124,7 @@ def _build_ui(page: ft.Page) -> None:
         "quality_mode": load_quality_mode(),
         "android_quality": DEFAULT_ANDROID_QUALITY,
         "folder": get_output_dir(),
+        "last_failures": [],
     }
 
     # En Android la interfaz es un HUD táctil propio: controles más
@@ -365,6 +368,17 @@ def _build_ui(page: ft.Page) -> None:
         ),
     )
 
+    # Botón de reintento de fallidas (v2.0): aparece solo cuando una
+    # playlist termina con canciones fallidas anotadas.
+    retry_failed_button = ft.ElevatedButton(
+        "Reintentar solo fallidas",
+        icon=ft.Icons.REPLAY,
+        visible=False,
+        style=ft.ButtonStyle(
+            bgcolor=ft.Colors.ORANGE_700, color="#ffffff"
+        ),
+    )
+
     # El interruptor de «Descargar al USB» vive en la pestaña de USB
     # (solo Windows); se declara aquí a None y allí se sustituye.
     usb_sync_switch = None
@@ -441,6 +455,19 @@ def _build_ui(page: ft.Page) -> None:
                 log(f"Guardado en: {result.output_dir}")
                 for file_path in result.files:
                     log(f"• {Path(file_path).name}")
+                failures = getattr(result, "failures", None) or []
+                if failures:
+                    state["last_failures"] = failures
+                    log(f"⚠️ {len(failures)} canción(es) fallaron:")
+                    for failure in failures:
+                        log(f"✗ {failure.get('title')}: "
+                            f"{failure.get('error')}")
+                    log("Pulsa «Reintentar solo fallidas» para "
+                        "probar otra vez solo esas.")
+                    retry_failed_button.visible = True
+                else:
+                    state["last_failures"] = []
+                    retry_failed_button.visible = False
                 if not result.files:
                     log("No se anotó ningún archivo; revisa la carpeta de salida.")
                 if download_playlist and getattr(
@@ -463,6 +490,61 @@ def _build_ui(page: ft.Page) -> None:
 
         # La descarga va en otro hilo para no congelar la interfaz.
         threading.Thread(target=worker, daemon=True).start()
+
+    def run_retry_failed(_event=None) -> None:
+        pending = list(state.get("last_failures") or [])
+        if not pending:
+            return
+        retry_failed_button.visible = False
+        download_button.disabled = True
+        progress_bar.visible = True
+        page.update()
+
+        def worker() -> None:
+            still_failing: list[dict] = []
+            for item in pending:
+                item_url = (item.get("url") or "").strip()
+                if not item_url:
+                    still_failing.append(item)
+                    continue
+                log(f"Reintentando: {item.get('title') or item_url}")
+                try:
+                    result = download(
+                        url=item_url,
+                        output_dir=Path(state["folder"]),
+                        download_playlist=False,
+                        on_progress=on_progress,
+                        android_quality=(
+                            state["android_quality"] if android_ui else None
+                        ),
+                        audio_format=(
+                            None if android_ui else state["audio_format"]
+                        ),
+                        quality_mode=(
+                            None if android_ui else state["quality_mode"]
+                        ),
+                    )
+                    for file_path in result.files:
+                        log(f"• {Path(file_path).name}")
+                except Exception as exc:
+                    still_failing.append({**item, "error": str(exc)})
+                    log(f"⚠️ Sigue fallando "
+                        f"«{item.get('title')}»: {exc}")
+            state["last_failures"] = still_failing
+            retry_failed_button.visible = bool(still_failing)
+            progress_bar.visible = False
+            download_button.disabled = False
+            if still_failing:
+                status_text.value = (
+                    f"⚠️ Quedan {len(still_failing)} sin descargar."
+                )
+            else:
+                status_text.value = "✅ ¡Hecho! Ya están todas."
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    retry_failed_button.on_click = run_retry_failed
 
     def _playlist_choice(download_playlist: bool):
         def handler(_event) -> None:
@@ -881,6 +963,60 @@ def _build_ui(page: ft.Page) -> None:
 
     reorganize_button.on_click = run_reorganize
 
+    # Cookies opcionales de YouTube (archivo cookies.txt): si
+    # YouTube bloquea con «confirma que no eres un robot», las
+    # cookies de una sesión normal suelen desbloquear la descarga.
+    def _cookies_label() -> str:
+        path = load_cookies_path()
+        if path:
+            return f"Cookies: {Path(path).name}"
+        return "Sin archivo de cookies."
+
+    cookies_path_text = ft.Text(_cookies_label(), size=12,
+                                selectable=True)
+    cookies_picker = ft.FilePicker()
+    page.overlay.append(cookies_picker)
+
+    def _on_cookies_picked(event) -> None:
+        files = getattr(event, "files", None) or []
+        if files and files[0].path:
+            save_cookies_path(files[0].path)
+            cookies_path_text.value = _cookies_label()
+            log("🍪 Cookies guardadas: se usarán en las "
+                "descargas de YouTube.")
+            page.update()
+
+    cookies_picker.on_result = _on_cookies_picked
+
+    def _clear_cookies(_event=None) -> None:
+        save_cookies_path("")
+        cookies_path_text.value = _cookies_label()
+        page.update()
+
+    pick_cookies_button = ft.TextButton(
+        "Elegir cookies.txt", icon=ft.Icons.COOKIE,
+        on_click=lambda _e: cookies_picker.pick_files(
+            allowed_extensions=["txt"], allow_multiple=False
+        ),
+    )
+    clear_cookies_button = ft.TextButton(
+        "Quitar", icon=ft.Icons.CLEAR, on_click=_clear_cookies
+    )
+
+    # Botón directo al permiso de archivos (solo Android, visible
+    # cuando la música está en la carpeta interna): abre la
+    # pantalla de «Acceso a todos los archivos» de la app.
+    grant_access_button = ft.ElevatedButton(
+        "Conceder acceso a archivos",
+        icon=ft.Icons.FOLDER_OPEN,
+        visible=bool(
+            android_ui and is_android_internal_folder(state["folder"])
+        ),
+        on_click=lambda _e: threading.Thread(
+            target=android_permission_flow, daemon=True
+        ).start(),
+    )
+
     recents_column = ft.Column([], spacing=6)
 
     def _sync_recent(url: str) -> None:
@@ -1227,6 +1363,14 @@ def _build_ui(page: ft.Page) -> None:
             hint("Las descargas nuevas se guardarán ya ordenadas "
                  "en subcarpetas, según los datos de cada canción."),
             ft.Row([reorganize_button]),
+            ft.Text("Cookies de YouTube (opcional)", size=14,
+                    weight=ft.FontWeight.BOLD),
+            cookies_path_text,
+            ft.Row([pick_cookies_button, clear_cookies_button]),
+            hint("Si YouTube te bloquea con «confirma que no "
+                 "eres un robot», exporta las cookies de "
+                 "youtube.com a un archivo cookies.txt (con una "
+                 "extensión del navegador) y elígelo aquí."),
             ft.Text("Playlists recientes", size=14,
                     weight=ft.FontWeight.BOLD),
             recents_column,
@@ -1255,6 +1399,7 @@ def _build_ui(page: ft.Page) -> None:
                 3, ft.Icons.DOWNLOAD, "Pulsa el botón verde",
                 [
                     ft.Row([download_button]),
+                    ft.Row([retry_failed_button]),
                     progress_bar,
                     status_text,
                 ],
@@ -1264,6 +1409,7 @@ def _build_ui(page: ft.Page) -> None:
                 [
                     folder_path_text,
                     ft.Row([pick_folder_button, open_folder_button]),
+                    ft.Row([grant_access_button]),
                     hint("Si cambias la carpeta, se queda guardada "
                          "para siempre, aunque cierres la app."),
                     ft.Row([auto_update_switch]),
@@ -1374,6 +1520,10 @@ def _build_ui(page: ft.Page) -> None:
             folder_path_text.value = str(new_folder)
             log(f"📁 Carpeta de descargas: {new_folder}")
             page.update()
+        grant_access_button.visible = is_android_internal_folder(
+            state["folder"]
+        )
+        page.update()
 
     def android_permission_flow() -> None:
         if permission_handler is None:
