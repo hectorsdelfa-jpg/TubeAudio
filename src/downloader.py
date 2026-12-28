@@ -37,6 +37,26 @@ QUALITIES: dict[str, str] = {
 }
 DEFAULT_QUALITY = "320"
 
+# Calidades en Android: sin ffmpeg no hay conversión a MP3, así que se
+# guarda el audio ORIGINAL de YouTube tal cual. Dos opciones: la máxima
+# calidad real que entregue YouTube (M4A u Opus, sin pérdida por
+# reconversión) o una versión ligera que ocupa menos espacio.
+ANDROID_QUALITY_MAX = "max"
+ANDROID_QUALITY_LIGHT = "light"
+ANDROID_QUALITIES: list[str] = [ANDROID_QUALITY_MAX, ANDROID_QUALITY_LIGHT]
+ANDROID_FORMATS: dict[str, str] = {
+    ANDROID_QUALITY_MAX: "bestaudio[ext=m4a]/bestaudio",
+    ANDROID_QUALITY_LIGHT: (
+        "worstaudio[ext=m4a]/bestaudio[abr<=96]/worstaudio/bestaudio"
+    ),
+}
+DEFAULT_ANDROID_QUALITY = ANDROID_QUALITY_MAX
+
+
+def normalize_android_quality(quality: str | None) -> str:
+    """'max' o 'light'; cualquier otra cosa cae en la máxima."""
+    return quality if quality in ANDROID_FORMATS else ANDROID_QUALITY_MAX
+
 # Callback de progreso: recibe (estado, porcentaje | None, texto)
 # estado: "downloading" | "processing" | "finished" | "error"
 ProgressCallback = Callable[[str, Optional[float], str], None]
@@ -502,6 +522,7 @@ def build_ydl_opts(
     progress_hook: Optional[Callable[[dict], None]] = None,
     ffmpeg_location: Optional[str] = None,
     convert_to_mp3: bool = True,
+    android_quality: str | None = None,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -525,6 +546,12 @@ def build_ydl_opts(
         "quiet": True,
         "no_warnings": True,
     }
+    if not convert_to_mp3:
+        # Android sin ffmpeg: audio original con el selector de la
+        # calidad elegida (máxima o ligera), sin postprocesado.
+        opts["format"] = ANDROID_FORMATS[
+            normalize_android_quality(android_quality)
+        ]
     if convert_to_mp3:
         opts["writethumbnail"] = True
         opts["postprocessors"] = [
@@ -590,6 +617,7 @@ def download(
     download_playlist: bool = False,
     on_progress: Optional[ProgressCallback] = None,
     ffmpeg_location: Optional[str] = None,
+    android_quality: str | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -625,7 +653,14 @@ def download(
     format_note = ""
     if not convert_to_mp3:
         if is_android():
-            format_note = ANDROID_FALLBACK_NOTE
+            if normalize_android_quality(android_quality) == ANDROID_QUALITY_LIGHT:
+                format_note = (
+                    "En el móvil se guarda el audio original de "
+                    "YouTube en su versión ligera, para que ocupe "
+                    "menos espacio."
+                )
+            else:
+                format_note = ANDROID_FALLBACK_NOTE
             if on_progress is not None:
                 on_progress("processing", None, format_note)
         else:
@@ -672,6 +707,7 @@ def download(
         progress_hook=_collect_hook,
         ffmpeg_location=resolved_ffmpeg,
         convert_to_mp3=convert_to_mp3,
+        android_quality=android_quality,
     )
 
     try:
