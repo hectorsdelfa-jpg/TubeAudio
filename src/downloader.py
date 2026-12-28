@@ -19,6 +19,7 @@ no esté instalado. La construcción de opciones no necesita red ni yt-dlp.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import shutil
@@ -849,6 +850,90 @@ def save_cookies_path(path: str) -> None:
     _save_settings(data)
 
 
+def load_rate_limit_kbps() -> int:
+    """Límite de velocidad de descarga en KB/s (0 = sin límite)."""
+    value = _load_settings().get("rate_limit_kbps")
+    if isinstance(value, int) and 0 <= value <= 102400:
+        return value
+    return 0
+
+
+def save_rate_limit_kbps(kbps: int) -> None:
+    data = _load_settings()
+    data["rate_limit_kbps"] = max(0, int(kbps))
+    _save_settings(data)
+
+
+def load_parallel_downloads() -> int:
+    """Descargas simultáneas de la cola: 1, 2 o 3."""
+    value = _load_settings().get("parallel_downloads")
+    return value if value in (1, 2, 3) else 1
+
+
+def save_parallel_downloads(count: int) -> None:
+    data = _load_settings()
+    data["parallel_downloads"] = count if count in (1, 2, 3) else 1
+    _save_settings(data)
+
+
+def load_finish_action() -> str:
+    """Acción al terminar la cola (PC): '', 'sound' o 'folder'."""
+    value = _load_settings().get("finish_action")
+    return value if value in ("sound", "folder") else ""
+
+
+def save_finish_action(value: str) -> None:
+    data = _load_settings()
+    data["finish_action"] = value if value in ("sound", "folder") else ""
+    _save_settings(data)
+
+
+def load_wifi_only() -> bool:
+    return _load_bool_setting("wifi_only", False)
+
+
+def save_wifi_only(enabled: bool) -> None:
+    _save_bool_setting("wifi_only", enabled)
+
+
+def queue_file_path() -> Path:
+    """La cola pendiente se guarda junto a los ajustes."""
+    return _SETTINGS_PATH.parent / "queue.json"
+
+
+def load_saved_queue() -> list[dict]:
+    """Elementos que quedaron sin descargar la vez anterior."""
+    try:
+        data = json.loads(queue_file_path().read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    result = []
+    for item in data:
+        if isinstance(item, dict) and isinstance(item.get("url"), str):
+            result.append({
+                "url": item["url"],
+                "playlist": bool(item.get("playlist")),
+                "usb": item.get("usb") if isinstance(
+                    item.get("usb"), str
+                ) else None,
+            })
+    return result
+
+
+def save_queue(items: list[dict]) -> None:
+    """Guarda los elementos pendientes de la cola (al cerrar, quedan)."""
+    try:
+        queue_file_path().parent.mkdir(parents=True, exist_ok=True)
+        queue_file_path().write_text(
+            json.dumps(items, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def archive_path() -> Path:
     """Ruta del archivo de control de descargas (junto a settings)."""
     return _SETTINGS_PATH.parent / "archive.txt"
@@ -1212,6 +1297,7 @@ def build_ydl_opts(
     outtmpl_override: str | None = None,
     restrict_filenames: bool = False,
     cookies_file: str | None = None,
+    rate_limit_kbps: int = 0,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -1248,6 +1334,8 @@ def build_ydl_opts(
         opts["max_sleep_interval"] = 3
     if cookies_file:
         opts["cookiefile"] = str(cookies_file)
+    if rate_limit_kbps and rate_limit_kbps > 0:
+        opts["ratelimit"] = int(rate_limit_kbps) * 1024
     if download_archive:
         opts["download_archive"] = str(download_archive)
     if restrict_filenames:
@@ -1469,6 +1557,8 @@ def download(
     remove_non_music: bool | None = None,
     skip_downloaded: bool | None = None,
     usb_drive: str | None = None,
+    rate_limit_kbps: int | None = None,
+    cancel_event=None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -1556,6 +1646,16 @@ def download(
     cookies_file = load_cookies_path() or None
     if cookies_file and not Path(cookies_file).is_file():
         cookies_file = None
+    # Límite de velocidad: si la llamada no lo trae, se lee del ajuste.
+    rate_limit = (
+        load_rate_limit_kbps()
+        if rate_limit_kbps is None
+        else max(0, int(rate_limit_kbps))
+    )
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadError("Descarga cancelada.")
 
     # Destino USB (solo Windows, modo coche): MP3 192, nombres
     # seguros y, en playlists, subcarpeta con las pistas numeradas.
@@ -1612,6 +1712,9 @@ def download(
     def _collect_hook(info: dict) -> None:
         # Reenvía el progreso y, al terminar cada pieza, anota el archivo
         # final: el MP3 convertido, o el original si no hubo conversión.
+        # Si la cola canceló esta descarga, se aborta en el siguiente
+        # evento de progreso levantando el error de cancelación.
+        _check_cancel()
         make_progress_hook(on_progress, converting=convert_to_mp3)(info)
         if info.get("status") == "finished":
             filename = info.get("filename")
@@ -1639,6 +1742,7 @@ def download(
         outtmpl_override=outtmpl_override,
         restrict_filenames=restrict_names,
         cookies_file=cookies_file,
+        rate_limit_kbps=rate_limit,
     )
 
     def _run_once(run_opts: dict, target_url: str):
@@ -1708,6 +1812,7 @@ def download(
             per_entry = True
             total = len(flat_entries)
             for index, entry in enumerate(flat_entries, start=1):
+                _check_cancel()
                 entry_title = (
                     str(entry.get("title", "")) or f"pista {index}"
                 )
@@ -1721,6 +1826,7 @@ def download(
                 try:
                     _run_with_fallback(entry_opts, clean_url)
                 except Exception as exc:
+                    _check_cancel()
                     if is_android() and _is_write_permission_error(exc):
                         raise DownloadError(
                             ANDROID_WRITE_ERROR_MESSAGE
