@@ -587,22 +587,57 @@ def default_output_dir() -> Path:
     sistema (antes era Descargas y nadie la encontraba):
 
     - Escritorio (Windows/macOS/Linux): ~/Music, tal cual.
-    - Android: la carpeta pública Music/TubeAudio si existe la ruta
-      típica de almacenamiento compartido; si no, Download/TubeAudio.
+    - Android: la carpeta de datos de la app (ver _android_internal_dir).
     """
-    # Android expone estas variables / rutas en la mayoría de runtimes.
-    android_storage = os.environ.get("ANDROID_STORAGE") or os.environ.get(
-        "EXTERNAL_STORAGE"
-    )
-    shared_music = Path("/storage/emulated/0/Music")
-    shared_download = Path("/storage/emulated/0/Download")
-    if android_storage or shared_download.is_dir() or shared_music.is_dir():
-        if shared_music.is_dir():
-            return shared_music / "TubeAudio"
-        base = shared_download if shared_download.is_dir() else Path(android_storage) / "Download"  # type: ignore[arg-type]
-        return base / "TubeAudio"
-
+    if is_android():
+        return _android_internal_dir()
     return Path.home() / "Music"
+
+
+def _is_writable_dir(folder: Path) -> bool:
+    """True si se puede crear y borrar un archivo de prueba dentro."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".tubeaudio_write_test"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _android_internal_dir() -> Path:
+    """
+    Carpeta de datos propia de la app en Android.
+
+    El almacenamiento compartido (/storage/emulated/0/Music/...) está
+    bloqueado por Scoped Storage y la escritura falla con [Errno 1]
+    Operation not permitted; la carpeta de datos de la app, en cambio,
+    siempre acepta escritura.
+    """
+    storage = os.environ.get("FLET_APP_STORAGE_DATA")
+    if storage:
+        return Path(storage) / "TubeAudio"
+    return Path.home() / "TubeAudio"
+
+
+ANDROID_WRITE_ERROR_MESSAGE = (
+    "Android no permite escribir en esa carpeta (permisos del "
+    "sistema). Pulsa «Cambiar carpeta» y elige otra carpeta."
+)
+
+
+def _is_write_permission_error(exc: BaseException) -> bool:
+    """¿Es un error de permisos de escritura (Errno 1 / EACCES)?"""
+    if isinstance(exc, PermissionError):
+        return True
+    text = str(exc)
+    return (
+        "Errno 1" in text
+        or "Errno 13" in text
+        or "Operation not permitted" in text
+        or "Permission denied" in text
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -787,8 +822,23 @@ def save_recent_playlist(name: str, url: str) -> None:
 
 
 def get_output_dir() -> Path:
-    """La carpeta a usar: la guardada por el usuario o la de por defecto."""
-    return load_saved_output_dir() or default_output_dir()
+    """
+    La carpeta a usar: la guardada por el usuario o la de por defecto.
+
+    En Android, si la carpeta guardada no acepta escritura (la antigua
+    por defecto en el almacenamiento compartido la bloquea Scoped
+    Storage), se pasa a la carpeta interna de la app y el cambio se
+    guarda: la app se autorrepara sin que nadie toque nada.
+    """
+    saved = load_saved_output_dir()
+    if saved is None:
+        return default_output_dir()
+    if is_android() and not _is_writable_dir(saved):
+        fallback = default_output_dir()
+        if fallback != saved:
+            save_output_dir(fallback)
+        return fallback
+    return saved
 
 
 def normalize_quality(quality: str | int | None) -> str:
@@ -1192,6 +1242,8 @@ def download(
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
+        if is_android() and _is_write_permission_error(exc):
+            raise DownloadError(ANDROID_WRITE_ERROR_MESSAGE) from exc
         raise DownloadError(
             f"No se pudo crear la carpeta de salida {out_dir}: {exc}"
         ) from exc
@@ -1234,6 +1286,8 @@ def download(
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=True)
     except Exception as exc:  # yt-dlp lanza varios tipos; se normaliza aquí
+        if is_android() and _is_write_permission_error(exc):
+            raise DownloadError(ANDROID_WRITE_ERROR_MESSAGE) from exc
         raise DownloadError(f"No se pudo completar la descarga: {exc}") from exc
 
     playlist_title = ""
