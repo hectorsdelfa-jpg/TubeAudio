@@ -7,8 +7,16 @@
 #
 # Flutter se fija a 3.29.2: es la línea contra la que está construido
 # Flet 0.28.3; dejar Flutter "a la última" rompía los APK (pantalla
-# negra). ffmpeg ya no se empaqueta: en escritorio la app lo descarga
-# una sola vez si no lo encuentra (ver downloader.ensure_ffmpeg).
+# negra).
+#
+# ffmpeg + ffprobe EMPAQUETADOS (v3.0.0): los trabajos de Windows y
+# macOS descargan la pareja de binarios a src/bin/ ANTES de compilar
+# y comprueban DESPUÉS que ambos quedaron dentro del artefacto (el
+# trabajo falla si falta alguno). Motivo: yt-dlp incrusta carátula
+# y metadatos con ffprobe; sin él, la descarga .m4a moría en el
+# postprocesado («ffprobe not found»). La app además lo degrada
+# con elegancia (respaldo mutagen) si algún día falta, y mantiene
+# la auto-descarga de escritorio como último respaldo.
 
 name: Build TubeAudio
 
@@ -57,8 +65,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet==${{ env.FLET_VERSION }}
 
+      # Pareja ffmpeg + ffprobe dentro del paquete (src/bin/): el
+      # zip de BtbN trae ambos .exe en su carpeta bin/.
+      - name: Bundle ffmpeg + ffprobe into src/bin
+        shell: powershell
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg-pack.zip
+          Expand-Archive -Path ffmpeg-pack.zip -DestinationPath ffmpeg-pack -Force
+          New-Item -ItemType Directory -Force -Path src\bin | Out-Null
+          $ffmpeg = Get-ChildItem -Recurse -Filter ffmpeg.exe ffmpeg-pack | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Recurse -Filter ffprobe.exe ffmpeg-pack | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw "El zip de BtbN no trae ffmpeg.exe/ffprobe.exe" }
+          Copy-Item $ffmpeg.FullName src\bin\ffmpeg.exe
+          Copy-Item $ffprobe.FullName src\bin\ffprobe.exe
+          Get-ChildItem src\bin
+
       - name: Build Windows app with flet build
         run: flet build windows -v
+
+      # Verificación obligatoria (v3.0.0): el artefacto de Windows
+      # debe contener AMBOS binarios; si no, el trabajo falla aquí
+      # y la release no sale coja.
+      - name: Verify ffmpeg + ffprobe are inside the Windows build
+        shell: powershell
+        run: |
+          $ffmpeg = Get-ChildItem -Recurse -Filter ffmpeg.exe build\windows -ErrorAction SilentlyContinue | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Recurse -Filter ffprobe.exe build\windows -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe NO esta dentro del build de Windows" }
+          if (-not $ffprobe) { throw "ffprobe.exe NO esta dentro del build de Windows" }
+          Write-Host "ffmpeg incluido: $($ffmpeg.FullName)"
+          Write-Host "ffprobe incluido: $($ffprobe.FullName)"
 
       - name: Zip the Windows build
         shell: powershell
@@ -105,8 +142,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet==${{ env.FLET_VERSION }}
 
+      # Pareja ffmpeg + ffprobe dentro del paquete (src/bin/):
+      # ffbinaries-prebuilt publica ambos binarios Intel de macOS
+      # en la misma release fijada (6.1).
+      - name: Bundle ffmpeg + ffprobe into src/bin
+        run: |
+          mkdir -p src/bin
+          curl -L -o /tmp/ffmpeg-mac.zip "https://github.com/vot/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-macos-64.zip"
+          curl -L -o /tmp/ffprobe-mac.zip "https://github.com/vot/ffbinaries-prebuilt/releases/download/v6.1/ffprobe-6.1-macos-64.zip"
+          unzip -o /tmp/ffmpeg-mac.zip -d /tmp/ffmpeg-mac
+          unzip -o /tmp/ffprobe-mac.zip -d /tmp/ffprobe-mac
+          cp "$(find /tmp/ffmpeg-mac -name ffmpeg -type f | head -n 1)" src/bin/ffmpeg
+          cp "$(find /tmp/ffprobe-mac -name ffprobe -type f | head -n 1)" src/bin/ffprobe
+          chmod +x src/bin/ffmpeg src/bin/ffprobe
+          ls -la src/bin
+
       - name: Build macOS app with flet build
         run: flet build macos -v
+
+      # Verificación obligatoria (v3.0.0): la .app debe contener
+      # AMBOS binarios; si falta alguno, el trabajo falla aquí.
+      - name: Verify ffmpeg + ffprobe are inside the macOS build
+        run: |
+          FFMPEG_FOUND="$(find build/macos -name ffmpeg -type f | head -n 1)"
+          FFPROBE_FOUND="$(find build/macos -name ffprobe -type f | head -n 1)"
+          if [ -z "$FFMPEG_FOUND" ]; then echo "ffmpeg NO esta dentro del build de macOS"; exit 1; fi
+          if [ -z "$FFPROBE_FOUND" ]; then echo "ffprobe NO esta dentro del build de macOS"; exit 1; fi
+          echo "ffmpeg incluido: $FFMPEG_FOUND"
+          echo "ffprobe incluido: $FFPROBE_FOUND"
 
       # ditto y NO `zip -r`: zip sigue los enlaces simbólicos del .app y
       # duplica su contenido hasta pasar de 2 GiB, y GitHub rechaza los
