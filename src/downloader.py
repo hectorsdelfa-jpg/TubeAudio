@@ -22,9 +22,12 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
+import struct
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -475,15 +478,37 @@ _JUNK_IN_BRACKETS = (
 _BRACKET_RE = _re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
 
 
-def clean_title(title: str) -> str:
+_FEAT_BRACKET_RE = _re.compile(
+    r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]",
+    _re.IGNORECASE,
+)
+_FEAT_TAIL_RE = _re.compile(
+    r"\s+(?:feat\.?|ft\.?|featuring)\s+.+$", _re.IGNORECASE
+)
+
+
+def clean_title(title: str, remove_feat: bool = False) -> str:
     """Quita la basura típica de YouTube: (Official Video), [HD]…"""
     def _repl(match) -> str:
         inner = match.group(1).lower()
         return "" if any(p in inner for p in _JUNK_IN_BRACKETS) else match.group(0)
 
     cleaned = _BRACKET_RE.sub(_repl, title or "")
+    if remove_feat:
+        # Regla configurable (Bloque 3): fuera los «feat.» y «ft.»
+        # inconsistentes, vengan entre paréntesis o sueltos al final.
+        cleaned = _FEAT_BRACKET_RE.sub("", cleaned)
+        cleaned = _FEAT_TAIL_RE.sub("", cleaned)
     cleaned = _re.sub(r"\s+", " ", cleaned).strip(" -–—|·")
     return cleaned or (title or "").strip()
+
+
+def load_clean_remove_feat() -> bool:
+    return _load_bool_setting("clean_remove_feat", False)
+
+
+def save_clean_remove_feat(enabled: bool) -> None:
+    _save_bool_setting("clean_remove_feat", enabled)
 
 
 _EMOJI_RE = _re.compile(
@@ -492,12 +517,15 @@ _EMOJI_RE = _re.compile(
 _UNSAFE_FILENAME_RE = _re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def sanitize_filename(name: str, max_len: int = 120) -> str:
+def sanitize_filename(name: str, max_len: int = 120,
+                      remove_feat: bool = False) -> str:
     """
     Nombre de archivo seguro en cualquier sistema (y en radios de
     coche): título limpio, sin emojis ni caracteres conflictivos.
     """
-    cleaned = _EMOJI_RE.sub("", clean_title(name or ""))
+    cleaned = _EMOJI_RE.sub(
+        "", clean_title(name or "", remove_feat=remove_feat)
+    )
     cleaned = _UNSAFE_FILENAME_RE.sub("", cleaned)
     cleaned = _re.sub(r"\s+", " ", cleaned).strip(" .")
     if len(cleaned) > max_len:
@@ -1559,12 +1587,13 @@ def make_progress_hook(
 # Post-proceso propio: nombres limpios e igualado de volumen
 # ---------------------------------------------------------------------------
 
-def _rename_cleaned(files: list[str]) -> list[str]:
+def _rename_cleaned(files: list[str],
+                    remove_feat: bool = False) -> list[str]:
     """Renombra cada archivo a su nombre limpio (si no choca)."""
     renamed: list[str] = []
     for file_path in files:
         path = Path(file_path)
-        new_stem = sanitize_filename(path.stem)
+        new_stem = sanitize_filename(path.stem, remove_feat=remove_feat)
         if new_stem and new_stem != path.stem:
             target = path.with_name(new_stem + path.suffix)
             if not target.exists():
@@ -1835,6 +1864,7 @@ def download(
     trim_silence: bool | None = None,
     fade_seconds: int | None = None,
     download_range: tuple | None = None,
+    remove_feat: bool | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -2202,7 +2232,14 @@ def download(
 
     # Nombres limpios en todas las plataformas (sin basura de
     # YouTube, sin emojis ni caracteres conflictivos).
-    collected_files = _rename_cleaned(collected_files)
+    feat_off = (
+        load_clean_remove_feat()
+        if remove_feat is None
+        else bool(remove_feat)
+    )
+    collected_files = _rename_cleaned(
+        collected_files, remove_feat=feat_off
+    )
 
     # Verificación de integridad (Bloque 2): ningún archivo vacío
     # o dañado se entrega como si estuviera bien.
@@ -2272,6 +2309,66 @@ def download(
             collected_files, info, out_dir, organize_mode, download_playlist
         )
 
+    # Aviso de duplicados (Bloque 3): si en la carpeta ya había una
+    # canción con el mismo título+artista normalizado, se avisa
+    # (el archive.txt no cubre archivos copiados a mano).
+    if collected_files and on_progress is not None:
+        try:
+            new_paths = {str(Path(f)) for f in collected_files}
+            existing_keys = {
+                library_match_key(entry)
+                for entry in scan_library(out_dir)
+                if entry["path"] not in new_paths
+            }
+            for file_path in collected_files:
+                file_tags = read_audio_tags(file_path)
+                key = (
+                    normalize_match_key(
+                        file_tags.get("title")
+                        or clean_title(Path(file_path).stem)
+                    )
+                    + "|"
+                    + normalize_match_key(file_tags.get("artist"))
+                )
+                if key in existing_keys:
+                    on_progress(
+                        "processing", None,
+                        "⚠️ Ya tenías una canción igual en la "
+                        f"carpeta: {Path(file_path).name}",
+                    )
+        except Exception:
+            pass
+
+    # Historial buscable (Bloque 3): éxitos y fallos, con fecha.
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M")
+        history_entries = [
+            {
+                "date": stamp,
+                "title": Path(f).stem,
+                "url": raw_url,
+                "format": Path(f).suffix.lstrip("."),
+                "status": "ok",
+                "error": "",
+            }
+            for f in collected_files
+        ]
+        history_entries += [
+            {
+                "date": stamp,
+                "title": failure.get("title", ""),
+                "url": failure.get("url", ""),
+                "format": "",
+                "status": "error",
+                "error": failure.get("error", ""),
+            }
+            for failure in failures
+        ]
+        if history_entries:
+            append_history(history_entries)
+    except Exception:
+        pass
+
     if on_progress is not None:
         if convert_to_mp3:
             on_progress("finished", 100.0, "Descarga completada.")
@@ -2288,3 +2385,344 @@ def download(
         format_note=format_note,
         failures=failures,
     )
+
+
+# ---------------------------------------------------------------------------
+# Bloque 3 (v2.0): biblioteca, metadatos y organización
+# ---------------------------------------------------------------------------
+
+AUDIO_EXTENSIONS = (
+    ".mp3", ".m4a", ".webm", ".opus", ".flac", ".wav", ".ogg",
+)
+
+
+def normalize_match_key(text) -> str:
+    """Clave de comparación: minúsculas, sin acentos ni símbolos."""
+    value = unicodedata.normalize("NFKD", str(text or ""))
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    value = re.sub(r"[^a-z0-9]+", " ", value.lower())
+    return " ".join(value.split())
+
+
+def _title_from_filename(path: Path) -> str:
+    stem = re.sub(r"^\d+\s*-\s*", "", path.stem)
+    return clean_title(stem)
+
+
+def scan_library(folder) -> list[dict]:
+    """
+    Recorre la carpeta (y sus subcarpetas) y describe cada audio:
+    título/artista/álbum de las etiquetas si las hay, y si no, del
+    nombre del archivo.
+    """
+    root = Path(folder)
+    entries: list[dict] = []
+    if not root.is_dir():
+        return entries
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() \
+                or path.suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        tags = read_audio_tags(path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        entries.append({
+            "path": str(path),
+            "name": path.name,
+            "title": tags.get("title") or _title_from_filename(path),
+            "artist": tags.get("artist", ""),
+            "album": tags.get("album", ""),
+            "year": tags.get("year", ""),
+            "genre": tags.get("genre", ""),
+            "bpm": tags.get("bpm"),
+            "size": size,
+        })
+    return entries
+
+
+def library_match_key(entry: dict) -> str:
+    return (
+        normalize_match_key(entry.get("title"))
+        + "|"
+        + normalize_match_key(entry.get("artist"))
+    )
+
+
+def find_duplicate_groups(entries: list[dict]) -> list[list[dict]]:
+    """Grupos de canciones con el mismo título+artista normalizado."""
+    groups: dict[str, list[dict]] = {}
+    for entry in entries:
+        if not normalize_match_key(entry.get("title")):
+            continue
+        groups.setdefault(library_match_key(entry), []).append(entry)
+    return [g for g in groups.values() if len(g) > 1]
+
+
+def library_stats(folder, ffmpeg_location=None) -> dict:
+    """Estadísticas: canciones, peso, duración y artistas top."""
+    entries = scan_library(folder)
+    total_size = sum(e["size"] for e in entries)
+    total_duration: Optional[float] = None
+    binary = _ffmpeg_binary(find_ffmpeg(ffmpeg_location))
+    if binary is not None and entries:
+        total = 0.0
+        measured = 0
+        for entry in entries[:300]:
+            duration = _probe_duration(entry["path"], ffmpeg_location)
+            if duration:
+                total += duration
+                measured += 1
+        if measured:
+            total_duration = total
+    artists: dict[str, int] = {}
+    for entry in entries:
+        if entry["artist"]:
+            artists[entry["artist"]] = artists.get(entry["artist"], 0) + 1
+    top_artists = sorted(
+        artists.items(), key=lambda kv: (-kv[1], kv[0])
+    )[:5]
+    by_format: dict[str, int] = {}
+    for entry in entries:
+        ext = Path(entry["path"]).suffix.lstrip(".").lower()
+        by_format[ext] = by_format.get(ext, 0) + 1
+    return {
+        "count": len(entries),
+        "total_size": total_size,
+        "total_duration": total_duration,
+        "top_artists": top_artists,
+        "by_format": by_format,
+    }
+
+
+def format_size(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def write_m3u8(folder, entries: list[dict] | None = None,
+               filename: str = "TubeAudio.m3u8",
+               ffmpeg_location=None) -> Path:
+    """
+    Genera/actualiza la lista .m3u8 de la carpeta (para VLC y
+    radios de coche), con rutas relativas y duración si se puede
+    medir.
+    """
+    root = Path(folder)
+    if entries is None:
+        entries = scan_library(root)
+    lines = ["#EXTM3U"]
+    for entry in entries:
+        duration = _probe_duration(entry["path"], ffmpeg_location)
+        label = (
+            f"{entry['artist']} - {entry['title']}"
+            if entry["artist"]
+            else entry["title"]
+        )
+        lines.append(
+            f"#EXTINF:{int(duration) if duration else -1},{label}"
+        )
+        try:
+            relative = Path(entry["path"]).relative_to(root)
+            lines.append(str(relative))
+        except ValueError:
+            lines.append(entry["path"])
+    target = root / filename
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def _build_id3v2(tags: dict) -> bytes:
+    """Etiqueta ID3v2.3 con los campos de texto dados."""
+    mapping = [
+        ("title", "TIT2"), ("artist", "TPE1"), ("album", "TALB"),
+        ("year", "TYER"), ("genre", "TCON"), ("bpm", "TBPM"),
+    ]
+    frames = b""
+    for key, frame_id in mapping:
+        value = tags.get(key)
+        if value in (None, ""):
+            continue
+        payload = b"\x03" + str(value).encode("utf-8")
+        frames += (
+            frame_id.encode("ascii")
+            + struct.pack(">I", len(payload))
+            + b"\x00\x00"
+            + payload
+        )
+    size = len(frames)
+    synchsafe = bytes([
+        (size >> 21) & 0x7F, (size >> 14) & 0x7F,
+        (size >> 7) & 0x7F, size & 0x7F,
+    ])
+    return b"ID3" + bytes([3, 0, 0]) + synchsafe + frames
+
+
+def write_audio_tags(path, tags: dict) -> None:
+    """
+    Editor de etiquetas (Bloque 3): escribe título, artista,
+    álbum, año, género y BPM. Solo MP3 (ID3v2): el formato M4A no
+    se puede reescribir con la librería estándar sin arriesgar el
+    archivo, así que se avisa limpiamente.
+    """
+    target = Path(path)
+    if target.suffix.lower() != ".mp3":
+        raise DownloadError(
+            "Solo se pueden editar las etiquetas de archivos MP3; "
+            f"«{target.name}» es {target.suffix.lstrip('.').upper()}. "
+            "Si lo conviertes a MP3 con el conversor, podrás "
+            "editarlo."
+        )
+    data = target.read_bytes()
+    if data[:3] == b"ID3" and len(data) >= 10:
+        old_size = 0
+        for byte in data[6:10]:
+            old_size = (old_size << 7) | (byte & 0x7F)
+        data = data[10 + old_size:]
+    target.write_bytes(_build_id3v2(tags) + data)
+
+
+_FAT32_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def fat32_safe_name(name: str) -> str:
+    """Nombre seguro para FAT32 (radios de coche y pendrives)."""
+    return _FAT32_UNSAFE_RE.sub("_", name).strip(" .") or "audio"
+
+
+def sync_library_to_usb(folder, target_dir) -> tuple[int, int, int]:
+    """
+    Exportador a USB (Bloque 3): copia al destino solo las
+    canciones que no estén ya (mismo nombre tras sanear y mismo
+    tamaño), con nombres seguros para FAT32. Devuelve
+    (copiadas, saltadas, fallos).
+    """
+    target = Path(target_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    copied = skipped = failed = 0
+    for entry in scan_library(folder):
+        source = Path(entry["path"])
+        dest = target / fat32_safe_name(source.name)
+        try:
+            if dest.is_file() and dest.stat().st_size == entry["size"]:
+                skipped += 1
+                continue
+            shutil.copy2(source, dest)
+            copied += 1
+        except OSError:
+            failed += 1
+    return copied, skipped, failed
+
+
+# --- Favoritos (Bloque 4 los usa el reproductor; viven en ajustes) ---
+
+def load_favorites() -> list[str]:
+    value = _load_settings().get("favorites")
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
+def save_favorites(paths: list[str]) -> None:
+    data = _load_settings()
+    data["favorites"] = list(paths)
+    _save_settings(data)
+
+
+def toggle_favorite(path: str) -> bool:
+    """Añade o quita un favorito; devuelve el estado nuevo."""
+    favorites = load_favorites()
+    if path in favorites:
+        favorites.remove(path)
+        save_favorites(favorites)
+        return False
+    favorites.append(path)
+    save_favorites(favorites)
+    return True
+
+
+# --- Historial de descargas (Bloque 3) ---
+
+def history_file_path() -> Path:
+    return _SETTINGS_PATH.parent / "history.json"
+
+
+def load_history() -> list[dict]:
+    try:
+        data = json.loads(
+            history_file_path().read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def append_history(entries: list[dict]) -> None:
+    history = load_history()
+    history.extend(entries)
+    history = history[-500:]
+    try:
+        history_file_path().parent.mkdir(parents=True, exist_ok=True)
+        history_file_path().write_text(
+            json.dumps(history, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def search_history(query: str = "", status: str = "") -> list[dict]:
+    """Historial filtrado por texto y estado, lo nuevo primero."""
+    needle = normalize_match_key(query)
+    results = []
+    for entry in reversed(load_history()):
+        if status and entry.get("status") != status:
+            continue
+        if needle:
+            haystack = normalize_match_key(
+                f"{entry.get('title', '')} {entry.get('url', '')} "
+                f"{entry.get('format', '')} {entry.get('date', '')}"
+            )
+            if needle not in haystack:
+                continue
+        results.append(entry)
+    return results
+
+
+def get_stream_url(media_url: str) -> Optional[str]:
+    """
+    URL de streaming directa del mejor audio (Bloque 4: vista
+    previa sin descargar). None si no se puede obtener.
+    """
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+    try:
+        with yt_dlp.YoutubeDL(
+            {"quiet": True, "no_warnings": True, "noplaylist": True}
+        ) as ydl:
+            info = ydl.extract_info(media_url, download=False)
+    except Exception:
+        return None
+    if not info:
+        return None
+    formats = [
+        f for f in (info.get("formats") or [])
+        if f.get("url") and f.get("acodec") not in (None, "none")
+    ]
+    if not formats:
+        return info.get("url")
+    audio_only = [
+        f for f in formats if f.get("vcodec") in (None, "none")
+    ]
+    pool = audio_only or formats
+    best = max(pool, key=lambda f: f.get("abr") or 0)
+    return best.get("url")
