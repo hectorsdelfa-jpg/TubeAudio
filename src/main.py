@@ -70,6 +70,10 @@ def _build_ui(page: ft.Page) -> None:
     # al importar, el error se captura y se muestra en pantalla.
     from downloader import (
         QUALITIES,
+        ANDROID_QUALITIES,
+        ANDROID_QUALITY_LIGHT,
+        ANDROID_QUALITY_MAX,
+        DEFAULT_ANDROID_QUALITY,
         DEFAULT_QUALITY,
         DownloadError,
         download,
@@ -97,8 +101,15 @@ def _build_ui(page: ft.Page) -> None:
     # (la guardada por el usuario la última vez, o la de Música).
     state = {
         "quality": DEFAULT_QUALITY,
+        "android_quality": DEFAULT_ANDROID_QUALITY,
         "folder": get_output_dir(),
     }
+
+    # En Android la interfaz es un HUD táctil propio: controles más
+    # grandes, sin pestañas y con calidades de audio original en vez
+    # de los MP3 de escritorio (que necesitan ffmpeg).
+    android_ui = is_android()
+    download_label = "DESCARGAR MÚSICA" if android_ui else "DESCARGAR MP3"
 
     # ------------------------------------------------------------------
     # Controles principales
@@ -148,7 +159,8 @@ def _build_ui(page: ft.Page) -> None:
         if text and text.strip():
             url_field.value = text.strip()
             status_text.value = (
-                "✅ Enlace pegado. Ahora pulsa el botón verde «DESCARGAR MP3»."
+                f"✅ Enlace pegado. Ahora pulsa el botón verde "
+                f"«{download_label}»."
             )
         else:
             status_text.value = (
@@ -166,7 +178,7 @@ def _build_ui(page: ft.Page) -> None:
             ],
             tight=True,
         ),
-        height=50,
+        height=62 if android_ui else 50,
         on_click=run_paste,
     )
 
@@ -216,6 +228,54 @@ def _build_ui(page: ft.Page) -> None:
         spacing=8,
     )
     refresh_quality_cards()
+
+    # ------------------------------------------------------------------
+    # Calidad en Android: audio original de YouTube (máxima o ligera).
+    # Sin ffmpeg no hay MP3: se guarda el M4A/Opus tal cual llega.
+    # ------------------------------------------------------------------
+    android_quality_info = {
+        ANDROID_QUALITY_MAX: ("MÁXIMA CALIDAD",
+                              "El mejor audio que da YouTube"),
+        ANDROID_QUALITY_LIGHT: ("LIGERA", "Ocupa menos espacio"),
+    }
+    android_quality_cards: dict[str, ft.Container] = {}
+
+    def refresh_android_quality_cards() -> None:
+        for q, card in android_quality_cards.items():
+            selected = q == state["android_quality"]
+            card.bgcolor = SELECTED_BG if selected else CARD_BG
+            card.border = ft.border.all(3 if selected else 1,
+                                        GREEN if selected else CARD_BORDER)
+
+    def pick_android_quality(q: str) -> None:
+        state["android_quality"] = q
+        refresh_android_quality_cards()
+        page.update()
+
+    def make_android_quality_card(q: str) -> ft.Container:
+        title, sub = android_quality_info[q]
+        card = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Text(title, size=17, weight=ft.FontWeight.BOLD),
+                    ft.Text(sub, size=13),
+                ],
+                spacing=2,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=16,
+            border_radius=12,
+            expand=True,
+            on_click=lambda _e, qq=q: pick_android_quality(qq),
+        )
+        android_quality_cards[q] = card
+        return card
+
+    android_quality_row = ft.Row(
+        [make_android_quality_card(q) for q in ANDROID_QUALITIES],
+        spacing=8,
+    )
+    refresh_android_quality_cards()
 
     # ------------------------------------------------------------------
     # Carpeta: selector del sistema (botón) y elección persistente
@@ -283,13 +343,13 @@ def _build_ui(page: ft.Page) -> None:
         content=ft.Row(
             [
                 ft.Icon(ft.Icons.DOWNLOAD, size=26),
-                ft.Text("DESCARGAR MP3", size=20,
+                ft.Text(download_label, size=20,
                         weight=ft.FontWeight.BOLD),
             ],
             tight=True,
             alignment=ft.MainAxisAlignment.CENTER,
         ),
-        height=64,
+        height=76 if android_ui else 64,
         expand=True,
         style=ft.ButtonStyle(
             bgcolor=GREEN,
@@ -316,6 +376,9 @@ def _build_ui(page: ft.Page) -> None:
                     quality=state["quality"],
                     download_playlist=bool(playlist_switch.value),
                     on_progress=on_progress,
+                    android_quality=(
+                        state["android_quality"] if android_ui else None
+                    ),
                 )
                 if getattr(result, "converted_to_mp3", True):
                     status_text.value = "✅ ¡Hecho! Canción guardada."
@@ -771,8 +834,23 @@ def _build_ui(page: ft.Page) -> None:
             spacing=12,
         )
 
-    music_content = ft.Column(
-        [
+    if android_ui:
+        quality_step_controls = [
+            ft.Text("Calidad de audio (M4A original)", size=16,
+                    weight=ft.FontWeight.BOLD),
+            android_quality_row,
+            hint("En el móvil se descarga el audio original de "
+                 "YouTube, sin convertir a MP3: es la máxima calidad "
+                 "real, sin pérdida por reconversión."),
+        ]
+    else:
+        quality_step_controls = [
+            quality_row,
+            hint("Ya viene puesta la máxima. No hace falta "
+                 "tocar nada si quieres lo mejor."),
+        ]
+
+    music_controls = [
             step_card(
                 1, ft.Icons.LINK, "Pega el enlace de YouTube",
                 [
@@ -790,11 +868,7 @@ def _build_ui(page: ft.Page) -> None:
             ),
             step_card(
                 2, ft.Icons.HIGH_QUALITY, "Elige la calidad",
-                [
-                    quality_row,
-                    hint("Ya viene puesta la máxima. No hace falta "
-                         "tocar nada si quieres lo mejor."),
-                ],
+                quality_step_controls,
             ),
             step_card(
                 3, ft.Icons.DOWNLOAD, "Pulsa el botón verde",
@@ -822,43 +896,57 @@ def _build_ui(page: ft.Page) -> None:
             log_list,
             ft.Divider(),
             ft.Text(LEGAL_FOOTER, size=11, italic=True),
+    ]
+
+    header_row = ft.Row(
+        [
+            ft.Icon(ft.Icons.MUSIC_NOTE, size=42, color=GREEN),
+            ft.Column(
+                [
+                    ft.Text(APP_NAME, size=30,
+                            weight=ft.FontWeight.BOLD),
+                    ft.Text("Descarga canciones de YouTube en MP3.",
+                            size=14),
+                ],
+                spacing=0,
+                expand=True,
+            ),
+            update_button,
         ],
-        spacing=14,
-        scroll=ft.ScrollMode.AUTO,
-        expand=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
 
     page.clean()
-    page.scroll = None
-    page.add(
-        ft.Row(
-            [
-                ft.Icon(ft.Icons.MUSIC_NOTE, size=42, color=GREEN),
-                ft.Column(
-                    [
-                        ft.Text(APP_NAME, size=30,
-                                weight=ft.FontWeight.BOLD),
-                        ft.Text("Descarga canciones de YouTube en MP3.",
-                                size=14),
-                    ],
-                    spacing=0,
-                    expand=True,
-                ),
-                update_button,
-            ],
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
-        ft.Tabs(
-            selected_index=0,
-            expand=True,
-            tabs=[
-                ft.Tab(text="Música", icon=ft.Icons.MUSIC_NOTE,
-                       content=music_content),
-                ft.Tab(text="Formatear USB", icon=ft.Icons.USB,
-                       content=usb_content),
-            ],
-        ),
-    )
+    if android_ui:
+        # HUD móvil: sin pestañas (nada de formatear USB) y scroll de
+        # página normal, con los controles táctiles grandes.
+        page.scroll = ft.ScrollMode.AUTO
+        page.add(
+            header_row,
+            ft.Column(music_controls, spacing=14),
+        )
+    else:
+        page.scroll = None
+        page.add(
+            header_row,
+            ft.Tabs(
+                selected_index=0,
+                expand=True,
+                tabs=[
+                    ft.Tab(
+                        text="Música", icon=ft.Icons.MUSIC_NOTE,
+                        content=ft.Column(
+                            music_controls,
+                            spacing=14,
+                            scroll=ft.ScrollMode.AUTO,
+                            expand=True,
+                        ),
+                    ),
+                    ft.Tab(text="Formatear USB", icon=ft.Icons.USB,
+                           content=usb_content),
+                ],
+            ),
+        )
 
     # Comprobación silenciosa de actualizaciones al arrancar.
     run_update_check(manual=False)
