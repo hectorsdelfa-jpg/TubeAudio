@@ -78,6 +78,7 @@ def _build_ui(page: ft.Page) -> None:
         ANDROID_QUALITY_MAX,
         DEFAULT_ANDROID_QUALITY,
         DownloadError,
+        ACCENT_COLORS,
         append_history,
         classify_media_url,
         classify_youtube_url,
@@ -92,8 +93,10 @@ def _build_ui(page: ft.Page) -> None:
         is_android,
         is_android_internal_folder,
         library_stats,
+        load_accent_color,
         load_audio_format,
         load_auto_update,
+        load_theme_mode,
         load_clean_remove_feat,
         load_cookies_path,
         load_favorites,
@@ -114,9 +117,12 @@ def _build_ui(page: ft.Page) -> None:
         open_output_folder,
         read_audio_tags,
         reorganize_folder,
+        run_diagnostics,
+        save_accent_color,
         save_audio_format,
         save_clean_remove_feat,
         save_favorites,
+        save_theme_mode,
         scan_library,
         search_history,
         sync_library_to_usb,
@@ -153,8 +159,42 @@ def _build_ui(page: ft.Page) -> None:
         download_and_apply_update,
     )
 
+    # Tema visual (Bloque 6): paleta según el ajuste guardado.
+    # Se aplica al construir la interfaz; cambiarlo pide reabrir
+    # la app (aviso en Opciones).
+    global GREEN, GREEN_DARK, CARD_BG, CARD_BORDER, SELECTED_BG
+    _theme_mode = load_theme_mode()
+    _accent_hex = ACCENT_COLORS[load_accent_color()]
+    GREEN = _accent_hex
+    GREEN_DARK = _accent_hex
+    if _theme_mode == "light":
+        CARD_BG = "#ffffff"
+        CARD_BORDER = "#d1d5db"
+        SELECTED_BG = "#e5e7eb"
+    elif _theme_mode == "amoled":
+        CARD_BG = "#000000"
+        CARD_BORDER = "#262626"
+        SELECTED_BG = "#1f1f1f"
+    else:
+        CARD_BG = "#1f2937"
+        CARD_BORDER = "#374151"
+        _rgb = tuple(
+            int(_accent_hex[i:i + 2], 16) for i in (1, 3, 5)
+        )
+        SELECTED_BG = "#%02x%02x%02x" % tuple(
+            int(channel * 0.35) for channel in _rgb
+        )
+
     page.title = APP_NAME
-    page.theme_mode = ft.ThemeMode.DARK
+    page.theme_mode = (
+        ft.ThemeMode.LIGHT
+        if _theme_mode == "light"
+        else ft.ThemeMode.DARK
+    )
+    if _theme_mode == "light":
+        page.bgcolor = "#f3f4f6"
+    elif _theme_mode == "amoled":
+        page.bgcolor = "#000000"
     page.padding = 16
     page.scroll = ft.ScrollMode.AUTO
 
@@ -204,9 +244,91 @@ def _build_ui(page: ft.Page) -> None:
     )
     log_list = ft.ListView(expand=True, spacing=4, auto_scroll=True, height=160)
 
+    # Registro con memoria y filtro (Bloque 6): se guarda el
+    # texto de cada línea para poder filtrarlo, copiarlo o
+    # guardarlo a un archivo cuando algo falla.
+    log_lines: list[str] = []
+    log_filter_state = {"mode": "all"}
+
+    def _log_line_visible(message: str) -> bool:
+        mode = log_filter_state["mode"]
+        if mode == "errors":
+            return (
+                "✗" in message or "Error" in message
+                or "❌" in message
+            )
+        if mode == "warnings":
+            return "⚠️" in message or "⚠" in message
+        return True
+
     def log(message: str) -> None:
-        log_list.controls.append(ft.Text(message, size=12))
+        log_lines.append(message)
+        if len(log_lines) > 1000:
+            del log_lines[:200]
+        if _log_line_visible(message):
+            log_list.controls.append(ft.Text(message, size=12))
+            if len(log_list.controls) > 300:
+                del log_list.controls[:50]
         page.update()
+
+    def refresh_log_view() -> None:
+        log_list.controls = [
+            ft.Text(message, size=12)
+            for message in log_lines[-300:]
+            if _log_line_visible(message)
+        ]
+        page.update()
+
+    log_filter_dropdown = ft.Dropdown(
+        label="Ver",
+        value="all",
+        width=170,
+        options=[
+            ft.dropdown.Option("all", "Todo el registro"),
+            ft.dropdown.Option("errors", "Solo errores"),
+            ft.dropdown.Option("warnings", "Solo avisos"),
+        ],
+        on_change=lambda e: (
+            log_filter_state.update(
+                mode=e.control.value or "all"
+            ),
+            refresh_log_view(),
+        ),
+    )
+
+    def _copy_log(_event=None) -> None:
+        try:
+            page.set_clipboard("\n".join(log_lines))
+            status_text.value = "📋 Registro copiado al portapapeles."
+        except Exception:
+            status_text.value = "⚠️ No se pudo copiar el registro."
+        page.update()
+
+    def _save_log(_event=None) -> None:
+        try:
+            target = Path(state["folder"]) / "tubeaudio-log.txt"
+            target.write_text(
+                "\n".join(log_lines), encoding="utf-8"
+            )
+            status_text.value = f"💾 Registro guardado: {target.name}"
+        except Exception as exc:
+            status_text.value = f"⚠️ No se pudo guardar: {exc}"
+        page.update()
+
+    log_toolbar = ft.Row(
+        [
+            log_filter_dropdown,
+            ft.TextButton(
+                "Copiar registro", icon=ft.Icons.CONTENT_COPY,
+                on_click=_copy_log,
+            ),
+            ft.TextButton(
+                "Guardar .txt", icon=ft.Icons.SAVE,
+                on_click=_save_log,
+            ),
+        ],
+        wrap=True,
+    )
 
     def on_progress(state_: str, percent, text: str) -> None:
         # Este callback llega desde el hilo de descarga: solo actualiza la UI.
@@ -1551,6 +1673,89 @@ def _build_ui(page: ft.Page) -> None:
         on_click=lambda _e: backup_picker.pick_files(
             allowed_extensions=["json"]
         ),
+    )
+
+    # Tema, acento y diagnóstico (Bloque 6).
+    theme_dropdown = ft.Dropdown(
+        label="Tema visual",
+        value=load_theme_mode(),
+        options=[
+            ft.dropdown.Option("dark", "Oscuro"),
+            ft.dropdown.Option("light", "Claro"),
+            ft.dropdown.Option("amoled", "AMOLED (negro puro)"),
+        ],
+        on_change=lambda e: (
+            save_theme_mode(e.control.value or "dark"),
+            log("🎨 Tema guardado: se aplica al cerrar y "
+                "reabrir la app."),
+        ),
+    )
+    accent_dropdown = ft.Dropdown(
+        label="Color de acento",
+        value=load_accent_color(),
+        options=[
+            ft.dropdown.Option(key, key.capitalize())
+            for key in ACCENT_COLORS
+        ],
+        on_change=lambda e: (
+            save_accent_color(e.control.value or "verde"),
+            log("🎨 Acento guardado: se aplica al cerrar y "
+                "reabrir la app."),
+        ),
+    )
+    diagnostics_text = ft.Text("", size=12, selectable=True)
+
+    def _run_diagnostics_ui(_event=None) -> None:
+        diagnostics_text.value = "Comprobando el sistema…"
+        page.update()
+
+        def worker() -> None:
+            info = run_diagnostics(state["folder"])
+            lines = [
+                f"Versión de la app: {VERSION}",
+                f"yt-dlp: {info['ytdlp_version'] or 'no disponible'}",
+                "ffmpeg: "
+                + (
+                    info["ffmpeg_version"]
+                    or "no encontrado (en el móvil es lo normal: "
+                       "se guarda el audio original)",
+                ),
+                "YouTube alcanzable: "
+                + ("sí" if info["youtube_reachable"] else "no"),
+                "Espacio libre en la carpeta: "
+                + (
+                    format_size(info["disk_free_bytes"])
+                    if info["disk_free_bytes"]
+                    else "—"
+                ),
+                "Plataforma: "
+                + ("Android" if info["android"] else info["platform"]),
+            ]
+            if android_ui and permission_handler is not None:
+                try:
+                    from flet_permission_handler import (
+                        PermissionType as _PT,
+                    )
+
+                    status = permission_handler.check_permission(
+                        _PT.MANAGE_EXTERNAL_STORAGE
+                    )
+                    lines.append(
+                        f"Permiso «Acceso a todos los archivos»: "
+                        f"{status}"
+                    )
+                except Exception:
+                    lines.append(
+                        "Permiso de archivos: no comprobable ahora"
+                    )
+            diagnostics_text.value = "\n".join(lines)
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    diagnostics_button = ft.ElevatedButton(
+        "Comprobar sistema", icon=ft.Icons.HEALTH_AND_SAFETY,
+        on_click=_run_diagnostics_ui,
     )
 
     # Botón directo al permiso de archivos (solo Android, visible
@@ -3129,6 +3334,13 @@ def _build_ui(page: ft.Page) -> None:
                  "favoritos, historial y la lista de canciones "
                  "ya descargadas. Se guarda como "
                  "«tubeaudio-copia.json» en tu carpeta de música."),
+            ft.Text("Tema y diagnóstico", size=14,
+                    weight=ft.FontWeight.BOLD),
+            ft.Row([theme_dropdown, accent_dropdown]),
+            hint("El tema y el acento se aplican al cerrar y "
+                 "reabrir la app."),
+            ft.Row([diagnostics_button]),
+            diagnostics_text,
         ]
     )
     if android_ui:
@@ -3232,10 +3444,42 @@ def _build_ui(page: ft.Page) -> None:
                 options_controls,
             ),
             ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
+            log_toolbar,
             log_list,
             ft.Divider(),
             ft.Text(LEGAL_FOOTER, size=11, italic=True),
     ]
+
+    # Modo compacto (Bloque 6, solo PC): ventana pequeña siempre
+    # visible en una esquina.
+    compact_state = {"on": False}
+
+    def _toggle_compact(_event=None) -> None:
+        try:
+            window = page.window
+            if compact_state["on"]:
+                window.width = 1100
+                window.height = 820
+                window.always_on_top = False
+                compact_state["on"] = False
+                log("🪟 Modo normal.")
+            else:
+                window.width = 460
+                window.height = 720
+                window.always_on_top = True
+                compact_state["on"] = True
+                log("🪟 Modo compacto: ventana pequeña siempre "
+                    "encima. Pulsa el botón otra vez para volver.")
+            page.update()
+        except Exception:
+            log("⚠️ El modo compacto es solo para PC.")
+
+    compact_button = ft.IconButton(
+        ft.Icons.COMPRESS,
+        tooltip="Modo compacto (PC)",
+        on_click=_toggle_compact,
+        visible=not android_ui,
+    )
 
     header_row = ft.Row(
         [
@@ -3250,10 +3494,30 @@ def _build_ui(page: ft.Page) -> None:
                 spacing=0,
                 expand=True,
             ),
+            compact_button,
             update_button,
         ],
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
     )
+
+    # Atajos de teclado (Bloque 6, PC): Ctrl+V pega y descarga,
+    # Ctrl+Enter descarga lo que haya en el campo, y Espacio
+    # pone en pausa/reanuda el reproductor (solo si no estás
+    # escribiendo en los campos principales).
+    if not android_ui:
+        def _on_keyboard(event) -> None:
+            key = (getattr(event, "key", "") or "").lower()
+            if getattr(event, "ctrl", False) and key == "v":
+                run_paste(None)
+            elif getattr(event, "ctrl", False) and key == "enter":
+                run_download()
+            elif key == " " and not (
+                (url_field.value or "").strip()
+                or (search_field.value or "").strip()
+            ):
+                _toggle_play()
+
+        page.on_keyboard_event = _on_keyboard
 
     page.clean()
     if android_ui:
