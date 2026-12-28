@@ -25,8 +25,11 @@ costaba saber dónde pegar el enlace y qué tocar):
 
 from __future__ import annotations
 
+import sys
 import threading
+import time
 import traceback
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import flet as ft
@@ -83,6 +86,11 @@ def _build_ui(page: ft.Page) -> None:
         load_audio_format,
         load_auto_update,
         load_cookies_path,
+        load_finish_action,
+        load_parallel_downloads,
+        load_rate_limit_kbps,
+        load_saved_queue,
+        load_wifi_only,
         load_normalize_audio,
         load_organize_mode,
         load_quality_mode,
@@ -94,6 +102,11 @@ def _build_ui(page: ft.Page) -> None:
         save_audio_format,
         save_auto_update,
         save_cookies_path,
+        save_finish_action,
+        save_parallel_downloads,
+        save_queue,
+        save_rate_limit_kbps,
+        save_wifi_only,
         save_normalize_audio,
         save_organize_mode,
         save_output_dir,
@@ -383,16 +396,236 @@ def _build_ui(page: ft.Page) -> None:
     # (solo Windows); se declara aquí a None y allí se sustituye.
     usb_sync_switch = None
 
+    # ------------------------------------------------------------------
+    # Cola de descargas (v2.0, Bloque 1): todo pasa por la cola. Cada
+    # elemento es una canción o una playlist; el motor la procesa con
+    # 1-3 hilos según el ajuste. Se puede pausar, reordenar y cancelar
+    # por elemento, y lo pendiente se guarda para la próxima sesión.
+    # ------------------------------------------------------------------
+    queue_items: list[dict] = []
+    queue_lock = threading.Lock()
+    queue_gate: dict = {"mode": "open", "at": None}
+    queue_workers = {"alive": 0}
+    queue_session = {"worked": False, "wifi_warned": False}
+    _queue_seq = {"next": 1}
+
+    def _persist_queue() -> None:
+        save_queue([
+            {
+                "url": it["url"],
+                "playlist": it["playlist"],
+                "usb": it["usb"],
+            }
+            for it in queue_items
+            if it["status"] == "pending"
+        ])
+
+    def _queue_busy_count() -> int:
+        return sum(
+            1 for it in queue_items
+            if it["status"] in ("pending", "downloading")
+        )
+
+    def _play_done_sound() -> None:
+        try:
+            if sys.platform == "win32":
+                import winsound
+
+                winsound.MessageBeep()
+            elif sys.platform == "darwin":
+                import subprocess
+
+                for sound in (
+                    "/System/Library/Sounds/Glass.aiff",
+                    "/System/Library/Sounds/Ping.aiff",
+                ):
+                    if Path(sound).is_file():
+                        subprocess.Popen(["afplay", sound])
+                        break
+        except Exception:
+            pass
+
+    def _on_queue_drained() -> None:
+        progress_bar.visible = False
+        if _queue_busy_count() > 0 or not queue_session["worked"]:
+            page.update()
+            return
+        queue_session["worked"] = False
+        done = sum(1 for it in queue_items if it["status"] == "done")
+        bad = sum(
+            1 for it in queue_items
+            if it["status"] in ("error", "cancelled")
+        )
+        if bad:
+            status_text.value = (
+                f"Cola terminada: {done} hechas, {bad} con problemas."
+            )
+        else:
+            status_text.value = "✅ ¡Cola terminada! Todo descargado."
+        log(status_text.value)
+        if not android_ui:
+            action = load_finish_action()
+            if action == "sound":
+                _play_done_sound()
+            elif action == "folder":
+                open_output_folder(state["folder"])
+        page.update()
+
+    def _process_queue_item(item: dict) -> None:
+        queue_session["worked"] = True
+        progress_bar.visible = True
+        label = item["title"]
+        log(f"⬇️ Descargando: {label}")
+        refresh_queue_ui()
+        try:
+            result = download(
+                url=item["url"],
+                output_dir=Path(state["folder"]),
+                download_playlist=item["playlist"],
+                on_progress=on_progress,
+                android_quality=(
+                    state["android_quality"] if android_ui else None
+                ),
+                audio_format=(
+                    None if android_ui else state["audio_format"]
+                ),
+                quality_mode=(
+                    None if android_ui else state["quality_mode"]
+                ),
+                usb_drive=item["usb"],
+                cancel_event=item["cancel_event"],
+            )
+        except DownloadError as exc:
+            if item["cancel_event"].is_set():
+                item["status"] = "cancelled"
+                log(f"🚫 Cancelada: {label}")
+            else:
+                item["status"] = "error"
+                item["error"] = str(exc)
+                log(f"Error: {exc}")
+            refresh_queue_ui()
+            return
+        except Exception as exc:  # red de seguridad de la UI
+            item["status"] = "error"
+            item["error"] = str(exc)
+            log(f"Error inesperado: {exc}")
+            refresh_queue_ui()
+            return
+        item["status"] = "done"
+        if result.title:
+            item["title"] = result.title
+        if not result.converted_to_mp3:
+            note = (
+                result.format_note
+                or "Sin ffmpeg en el móvil: guardado en "
+                   "formato original."
+            )
+            log(note)
+        log(f"Guardado en: {result.output_dir}")
+        for file_path in result.files:
+            log(f"• {Path(file_path).name}")
+        if not result.files:
+            log("No se anotó ningún archivo; revisa la carpeta "
+                "de salida.")
+        failures = getattr(result, "failures", None) or []
+        if failures:
+            state["last_failures"] = failures
+            log(f"⚠️ {len(failures)} canción(es) fallaron:")
+            for failure in failures:
+                log(f"✗ {failure.get('title')}: "
+                    f"{failure.get('error')}")
+            log("Pulsa «Reintentar solo fallidas» para probar "
+                "otra vez solo esas.")
+            retry_failed_button.visible = True
+        if item["playlist"] and result.playlist_count:
+            save_recent_playlist(result.title, item["url"])
+            refresh_recents()
+        refresh_queue_ui()
+
+    def _queue_worker() -> None:
+        with queue_lock:
+            queue_workers["alive"] += 1
+        try:
+            while queue_gate["mode"] == "open":
+                with queue_lock:
+                    item = None
+                    for candidate in queue_items:
+                        if candidate["status"] == "pending":
+                            candidate["status"] = "downloading"
+                            item = candidate
+                            break
+                if item is None:
+                    return
+                _process_queue_item(item)
+                _persist_queue()
+        finally:
+            with queue_lock:
+                queue_workers["alive"] -= 1
+                drained = queue_workers["alive"] == 0
+            if drained:
+                _on_queue_drained()
+            refresh_queue_ui()
+
+    def ensure_queue_engine() -> None:
+        if queue_gate["mode"] != "open":
+            refresh_queue_ui()
+            return
+        if (
+            android_ui
+            and load_wifi_only()
+            and not queue_session["wifi_warned"]
+            and _queue_busy_count() > 0
+        ):
+            queue_session["wifi_warned"] = True
+            log("⚠️ «Solo Wi-Fi» está activado, pero esta versión "
+                "de Flet no permite saber si estás en Wi-Fi o con "
+                "datos móviles: revisa tu conexión antes de seguir.")
+        with queue_lock:
+            alive = queue_workers["alive"]
+        has_usb = any(
+            it["usb"] for it in queue_items
+            if it["status"] in ("pending", "downloading")
+        )
+        wanted = 1 if has_usb else load_parallel_downloads()
+        for _ in range(max(0, wanted - alive)):
+            threading.Thread(target=_queue_worker, daemon=True).start()
+        refresh_queue_ui()
+
+    def enqueue_download(url: str, download_playlist: bool,
+                         usb_drive=None, title=None) -> None:
+        item = {
+            "id": _queue_seq["next"],
+            "url": url,
+            "playlist": bool(download_playlist),
+            "usb": usb_drive,
+            "title": title or url,
+            "status": "pending",
+            "error": "",
+            "cancel_event": threading.Event(),
+        }
+        _queue_seq["next"] += 1
+        with queue_lock:
+            queue_items.append(item)
+        _persist_queue()
+        log(f"➕ Añadido a la cola: {item['title']}")
+        ensure_queue_engine()
+        refresh_queue_ui()
+
     def start_download(download_playlist: bool, url_override=None) -> None:
-        url = (
+        raw = (
             url_override
             if url_override is not None
             else (url_field.value or "")
         ).strip()
+        if not raw:
+            status_text.value = (
+                "Primero pega un enlace o busca una canción arriba."
+            )
+            page.update()
+            return
         if android_ui:
             # Por si el permiso de acceso llegó con la app abierta.
             refresh_android_folder()
-        output_dir = Path(state["folder"])
 
         # Destino USB en modo coche, si está activado en su pestaña.
         usb_letter = None
@@ -419,130 +652,34 @@ def _build_ui(page: ft.Page) -> None:
                 "(MP3 192, nombres limpios)."
             )
 
-        download_button.disabled = True
-        progress_bar.visible = True
-        progress_bar.value = 0
-        status_text.value = "Empezando…"
-        page.update()
-
-        def worker() -> None:
-            try:
-                result = download(
-                    url=url,
-                    output_dir=output_dir,
-                    download_playlist=download_playlist,
-                    on_progress=on_progress,
-                    android_quality=(
-                        state["android_quality"] if android_ui else None
-                    ),
-                    audio_format=(
-                        None if android_ui else state["audio_format"]
-                    ),
-                    quality_mode=(
-                        None if android_ui else state["quality_mode"]
-                    ),
+        lines = [
+            line.strip() for line in raw.splitlines() if line.strip()
+        ]
+        if len(lines) > 1:
+            # Varios enlaces de golpe (uno por línea): se encola
+            # cada uno; una línea que sea playlist entra como
+            # playlist y las demás como canciones sueltas.
+            for line in lines:
+                enqueue_download(
+                    line,
+                    classify_youtube_url(line) == "playlist",
                     usb_drive=usb_letter,
                 )
-                if getattr(result, "converted_to_mp3", True):
-                    status_text.value = "✅ ¡Hecho! Canción guardada."
-                else:
-                    note = (
-                        getattr(result, "format_note", "")
-                        or "Sin ffmpeg en el móvil: guardado en formato original."
-                    )
-                    status_text.value = f"✅ {note}"
-                    log(note)
-                log(f"Guardado en: {result.output_dir}")
-                for file_path in result.files:
-                    log(f"• {Path(file_path).name}")
-                failures = getattr(result, "failures", None) or []
-                if failures:
-                    state["last_failures"] = failures
-                    log(f"⚠️ {len(failures)} canción(es) fallaron:")
-                    for failure in failures:
-                        log(f"✗ {failure.get('title')}: "
-                            f"{failure.get('error')}")
-                    log("Pulsa «Reintentar solo fallidas» para "
-                        "probar otra vez solo esas.")
-                    retry_failed_button.visible = True
-                else:
-                    state["last_failures"] = []
-                    retry_failed_button.visible = False
-                if not result.files:
-                    log("No se anotó ningún archivo; revisa la carpeta de salida.")
-                if download_playlist and getattr(
-                    result, "playlist_count", None
-                ):
-                    save_recent_playlist(
-                        getattr(result, "title", ""), url
-                    )
-                    refresh_recents()
-            except DownloadError as exc:
-                status_text.value = "⚠️ No se pudo descargar."
-                log(f"Error: {exc}")
-            except Exception as exc:  # red de seguridad de la UI
-                status_text.value = "⚠️ Error inesperado."
-                log(f"Error inesperado: {exc}")
-            finally:
-                progress_bar.visible = False
-                download_button.disabled = False
-                page.update()
-
-        # La descarga va en otro hilo para no congelar la interfaz.
-        threading.Thread(target=worker, daemon=True).start()
+        else:
+            enqueue_download(
+                lines[0], download_playlist, usb_drive=usb_letter
+            )
 
     def run_retry_failed(_event=None) -> None:
         pending = list(state.get("last_failures") or [])
-        if not pending:
-            return
+        state["last_failures"] = []
         retry_failed_button.visible = False
-        download_button.disabled = True
-        progress_bar.visible = True
-        page.update()
-
-        def worker() -> None:
-            still_failing: list[dict] = []
-            for item in pending:
-                item_url = (item.get("url") or "").strip()
-                if not item_url:
-                    still_failing.append(item)
-                    continue
-                log(f"Reintentando: {item.get('title') or item_url}")
-                try:
-                    result = download(
-                        url=item_url,
-                        output_dir=Path(state["folder"]),
-                        download_playlist=False,
-                        on_progress=on_progress,
-                        android_quality=(
-                            state["android_quality"] if android_ui else None
-                        ),
-                        audio_format=(
-                            None if android_ui else state["audio_format"]
-                        ),
-                        quality_mode=(
-                            None if android_ui else state["quality_mode"]
-                        ),
-                    )
-                    for file_path in result.files:
-                        log(f"• {Path(file_path).name}")
-                except Exception as exc:
-                    still_failing.append({**item, "error": str(exc)})
-                    log(f"⚠️ Sigue fallando "
-                        f"«{item.get('title')}»: {exc}")
-            state["last_failures"] = still_failing
-            retry_failed_button.visible = bool(still_failing)
-            progress_bar.visible = False
-            download_button.disabled = False
-            if still_failing:
-                status_text.value = (
-                    f"⚠️ Quedan {len(still_failing)} sin descargar."
+        for failure in pending:
+            if failure.get("url"):
+                enqueue_download(
+                    failure["url"], False, title=failure.get("title")
                 )
-            else:
-                status_text.value = "✅ ¡Hecho! Ya están todas."
-            page.update()
-
-        threading.Thread(target=worker, daemon=True).start()
+        page.update()
 
     retry_failed_button.on_click = run_retry_failed
 
@@ -1346,6 +1483,317 @@ def _build_ui(page: ft.Page) -> None:
         padding=14,
     )
 
+    # ------------------------------------------------------------------
+    # Tarjeta de la cola (Bloque 1): lista, controles y programador
+    # ------------------------------------------------------------------
+    queue_column = ft.Column([], spacing=6)
+    queue_summary = ft.Text("", size=13)
+    parallel_dropdown = ft.Dropdown(
+        label="Descargas a la vez",
+        value=str(load_parallel_downloads()),
+        options=[
+            ft.dropdown.Option("1"),
+            ft.dropdown.Option("2"),
+            ft.dropdown.Option("3"),
+        ],
+        width=180,
+    )
+    pause_queue_button = ft.TextButton("Pausar la cola",
+                                       icon=ft.Icons.PAUSE)
+    clear_queue_button = ft.TextButton("Vaciar",
+                                       icon=ft.Icons.DELETE_SWEEP)
+    schedule_field = ft.TextField(label="Hora (HH:MM)",
+                                  hint_text="21:30", width=130)
+    schedule_button = ft.TextButton("Programar",
+                                    icon=ft.Icons.SCHEDULE)
+    unschedule_button = ft.TextButton(
+        "Cancelar programación", icon=ft.Icons.CANCEL, visible=False
+    )
+
+    def _on_parallel_change(_event=None) -> None:
+        save_parallel_downloads(int(parallel_dropdown.value or 1))
+        if (parallel_dropdown.value or "1") != "1":
+            log("⚠️ Descargar varias canciones a la vez puede "
+                "hacer que YouTube bloquee antes; úsalo con calma. "
+                "El cambio se aplica cuando la cola vuelva a "
+                "arrancar.")
+        page.update()
+
+    parallel_dropdown.on_change = _on_parallel_change
+
+    _QUEUE_ICONS = {
+        "pending": "⏳", "downloading": "⬇️", "done": "✅",
+        "error": "⚠️", "cancelled": "🚫",
+    }
+
+    def refresh_queue_ui() -> None:
+        rows = []
+        for item in queue_items:
+            label = item["title"]
+            if len(label) > 60:
+                label = label[:57] + "…"
+            text = f"{_QUEUE_ICONS.get(item['status'], '')} {label}"
+            if item["status"] == "error" and item["error"]:
+                text += f" — {item['error'][:70]}"
+            controls = [ft.Text(text, size=12, expand=True)]
+            if item["status"] == "pending":
+                controls.extend([
+                    ft.IconButton(
+                        ft.Icons.ARROW_UPWARD, icon_size=16,
+                        tooltip="Subir",
+                        on_click=lambda _e, i=item:
+                            _move_queue_item(i, -1),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.ARROW_DOWNWARD, icon_size=16,
+                        tooltip="Bajar",
+                        on_click=lambda _e, i=item:
+                            _move_queue_item(i, 1),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.CLOSE, icon_size=16,
+                        tooltip="Quitar",
+                        on_click=lambda _e, i=item:
+                            _remove_queue_item(i),
+                    ),
+                ])
+            elif item["status"] == "downloading":
+                controls.append(ft.IconButton(
+                    ft.Icons.CANCEL, icon_size=16,
+                    tooltip="Cancelar",
+                    on_click=lambda _e, i=item:
+                        _cancel_queue_item(i),
+                ))
+            rows.append(ft.Row(controls, spacing=2))
+        queue_column.controls = rows
+        done = sum(1 for i in queue_items if i["status"] == "done")
+        bad = sum(
+            1 for i in queue_items
+            if i["status"] in ("error", "cancelled")
+        )
+        summary = (
+            f"{done} hechas · {_queue_busy_count()} en la cola · "
+            f"{bad} con problemas"
+        )
+        if queue_gate["mode"] == "paused":
+            summary += " · ⏸ En pausa"
+        elif (
+            queue_gate["mode"] == "scheduled"
+            and queue_gate["at"] is not None
+        ):
+            summary += (
+                f" · 🕐 Programada para las {queue_gate['at']:%H:%M}"
+            )
+        queue_summary.value = summary
+        paused = queue_gate["mode"] == "paused"
+        pause_queue_button.text = (
+            "Reanudar la cola" if paused else "Pausar la cola"
+        )
+        pause_queue_button.icon = (
+            ft.Icons.PLAY_ARROW if paused else ft.Icons.PAUSE
+        )
+        page.update()
+
+    def _move_queue_item(item: dict, delta: int) -> None:
+        with queue_lock:
+            if item not in queue_items:
+                return
+            idx = queue_items.index(item)
+            target = idx + delta
+            if (
+                0 <= target < len(queue_items)
+                and queue_items[target]["status"] == "pending"
+            ):
+                queue_items[idx], queue_items[target] = (
+                    queue_items[target], queue_items[idx]
+                )
+        _persist_queue()
+        refresh_queue_ui()
+
+    def _remove_queue_item(item: dict) -> None:
+        with queue_lock:
+            if item["status"] == "pending" and item in queue_items:
+                queue_items.remove(item)
+        _persist_queue()
+        refresh_queue_ui()
+
+    def _cancel_queue_item(item: dict) -> None:
+        item["cancel_event"].set()
+        log(f"🚫 Cancelando: {item['title']}")
+        page.update()
+
+    def _toggle_pause(_event=None) -> None:
+        if queue_gate["mode"] == "paused":
+            queue_gate["mode"] = "open"
+            log("▶️ Cola reanudada.")
+            ensure_queue_engine()
+        elif queue_gate["mode"] == "open":
+            queue_gate["mode"] = "paused"
+            log("⏸ Cola en pausa: lo que está bajando termina; "
+                "lo demás espera.")
+        refresh_queue_ui()
+
+    pause_queue_button.on_click = _toggle_pause
+
+    def _clear_queue(_event=None) -> None:
+        with queue_lock:
+            queue_items[:] = [
+                i for i in queue_items if i["status"] == "downloading"
+            ]
+        _persist_queue()
+        refresh_queue_ui()
+
+    clear_queue_button.on_click = _clear_queue
+
+    def _set_schedule(_event=None) -> None:
+        raw = (schedule_field.value or "").strip()
+        try:
+            parts = raw.split(":")
+            hour, minute = int(parts[0]), int(parts[1])
+            now = datetime.now()
+            at = now.replace(hour=hour, minute=minute, second=0,
+                             microsecond=0)
+            if at <= now:
+                at += timedelta(days=1)
+        except Exception:
+            log("⚠️ Escribe la hora como HH:MM, por ejemplo 21:30.")
+            return
+        queue_gate["mode"] = "scheduled"
+        queue_gate["at"] = at
+        unschedule_button.visible = True
+        log(f"🕐 La cola empezará sola a las {at:%H:%M} del "
+            f"{at:%d/%m}. Deja la app abierta.")
+        refresh_queue_ui()
+
+    schedule_button.on_click = _set_schedule
+
+    def _cancel_schedule(_event=None) -> None:
+        queue_gate["mode"] = "paused"
+        queue_gate["at"] = None
+        unschedule_button.visible = False
+        log("Programación cancelada: la cola queda en pausa; "
+            "pulsa «Reanudar la cola» para empezar ya.")
+        refresh_queue_ui()
+
+    unschedule_button.on_click = _cancel_schedule
+
+    def _scheduler_loop() -> None:
+        while True:
+            time.sleep(15)
+            try:
+                if (
+                    queue_gate["mode"] == "scheduled"
+                    and queue_gate["at"] is not None
+                    and datetime.now() >= queue_gate["at"]
+                ):
+                    queue_gate["mode"] = "open"
+                    queue_gate["at"] = None
+                    unschedule_button.visible = False
+                    log("🕐 Ha llegado la hora: empieza la cola "
+                        "programada.")
+                    ensure_queue_engine()
+            except Exception:
+                pass
+
+    def _resume_saved_queue(_event=None) -> None:
+        page.close(resume_queue_dialog)
+        log("▶️ Retomando la cola guardada.")
+        ensure_queue_engine()
+
+    def _discard_saved_queue(_event=None) -> None:
+        page.close(resume_queue_dialog)
+        with queue_lock:
+            queue_items[:] = [
+                i for i in queue_items if i["status"] != "pending"
+            ]
+        save_queue([])
+        log("Cola guardada descartada.")
+        refresh_queue_ui()
+
+    resume_queue_dialog = ft.AlertDialog(
+        title=ft.Text("Cola sin terminar"),
+        content=ft.Text(
+            "La vez anterior quedó una cola con descargas sin "
+            "hacer. ¿Quieres retomarla?"
+        ),
+        actions=[
+            ft.TextButton("Descartar", on_click=_discard_saved_queue),
+            ft.TextButton("Retomar", on_click=_resume_saved_queue),
+        ],
+    )
+
+    queue_card_controls = [
+        queue_summary,
+        ft.Row([parallel_dropdown]),
+        hint("Con 2 o 3 a la vez se va más rápido, pero YouTube "
+             "puede bloquear antes. Con un USB conectado, la cola "
+             "va de una en una."),
+        ft.Row([pause_queue_button, clear_queue_button]),
+        queue_column,
+    ]
+    if not android_ui:
+        queue_card_controls.append(
+            ft.Row([schedule_field, schedule_button,
+                    unschedule_button])
+        )
+        queue_card_controls.append(
+            hint("Programa una hora y deja la app abierta: la "
+                 "cola empezará sola a esa hora.")
+        )
+    queue_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Row([
+                    ft.Icon(ft.Icons.QUEUE_MUSIC, color=GREEN),
+                    ft.Text("Cola de descargas", size=16,
+                            weight=ft.FontWeight.BOLD),
+                ]),
+                *queue_card_controls,
+            ],
+            spacing=10,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=14,
+    )
+
+    # Controles de Opciones del Bloque 1: límite de velocidad,
+    # solo Wi-Fi (móvil) y acción al terminar (PC).
+    rate_dropdown = ft.Dropdown(
+        label="Límite de velocidad de descarga",
+        value=str(load_rate_limit_kbps()),
+        options=[
+            ft.dropdown.Option("0", "Sin límite"),
+            ft.dropdown.Option("256", "256 KB/s"),
+            ft.dropdown.Option("512", "512 KB/s"),
+            ft.dropdown.Option("1024", "1 MB/s"),
+            ft.dropdown.Option("2048", "2 MB/s"),
+            ft.dropdown.Option("4096", "4 MB/s"),
+        ],
+        on_change=lambda _e: save_rate_limit_kbps(
+            int(rate_dropdown.value or 0)
+        ),
+    )
+    wifi_switch = ft.Switch(
+        label="Solo Wi-Fi (móvil)",
+        value=load_wifi_only(),
+        on_change=lambda e: save_wifi_only(bool(e.control.value)),
+    )
+    finish_dropdown = ft.Dropdown(
+        label="Al terminar la cola (PC)",
+        value=load_finish_action(),
+        options=[
+            ft.dropdown.Option("", "No hacer nada"),
+            ft.dropdown.Option("sound", "Reproducir un sonido"),
+            ft.dropdown.Option("folder",
+                               "Abrir la carpeta de música"),
+        ],
+        on_change=lambda _e: save_finish_action(
+            finish_dropdown.value or ""
+        ),
+    )
+
     options_controls = []
     if not android_ui:
         options_controls.append(ft.Row([normalize_switch]))
@@ -1374,8 +1822,28 @@ def _build_ui(page: ft.Page) -> None:
             ft.Text("Playlists recientes", size=14,
                     weight=ft.FontWeight.BOLD),
             recents_column,
+            ft.Text("Límite de velocidad", size=14,
+                    weight=ft.FontWeight.BOLD),
+            rate_dropdown,
+            hint("Limita lo que baja la app para no saturar el "
+                 "Wi-Fi de casa. Se aplica a las descargas que "
+                 "empiecen a partir de ahora."),
         ]
     )
+    if android_ui:
+        options_controls.append(ft.Row([wifi_switch]))
+        options_controls.append(
+            hint("Aviso honesto: esta versión de Flet no permite "
+                 "saber si el móvil está en Wi-Fi o con datos, "
+                 "así que la app te avisa al empezar la cola pero "
+                 "no puede bloquearla sola.")
+        )
+    else:
+        options_controls.append(
+            ft.Text("Al terminar la cola", size=14,
+                    weight=ft.FontWeight.BOLD)
+        )
+        options_controls.append(finish_dropdown)
 
     music_controls = [
             search_card,
@@ -1404,6 +1872,7 @@ def _build_ui(page: ft.Page) -> None:
                     status_text,
                 ],
             ),
+            queue_card,
             step_card(
                 4, ft.Icons.FOLDER, "Dónde va la música",
                 [
@@ -1562,6 +2031,29 @@ def _build_ui(page: ft.Page) -> None:
 
     if usb_supported():
         refresh_usb_list()
+
+    # Cola que quedó sin terminar la vez anterior: se restaura y
+    # se pregunta si retomarla (Bloque 1, reanudación inteligente).
+    saved_queue = load_saved_queue()
+    if saved_queue:
+        for saved in saved_queue:
+            queue_items.append({
+                "id": _queue_seq["next"],
+                "url": saved["url"],
+                "playlist": saved["playlist"],
+                "usb": saved["usb"],
+                "title": saved["url"],
+                "status": "pending",
+                "error": "",
+                "cancel_event": threading.Event(),
+            })
+            _queue_seq["next"] += 1
+        refresh_queue_ui()
+        page.open(resume_queue_dialog)
+
+    # Vigilante del programador de descargas (solo PC).
+    if not android_ui:
+        threading.Thread(target=_scheduler_loop, daemon=True).start()
 
 
 def main(page: ft.Page) -> None:
