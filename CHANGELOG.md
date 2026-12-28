@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.0.0] - 2026-12-28
+
+La gran actualización: cola de descargas completa, procesado de audio con ffmpeg, biblioteca con metadatos, reproductor integrado, multi-plataforma y temas. En Android no hay ffmpeg: se sigue guardando el audio original de YouTube, y las funciones de conversión avisan limpiamente en vez de fallar.
+
+### Added
+- Cola de descargas: varios enlaces de golpe (uno por línea), pausar/reanudar, cancelar y reordenar por canción, 1-3 descargas en paralelo, cola guardada que se ofrece retomar al reabrir, límite de velocidad, programador por hora y acción al terminar (sonido o abrir carpeta) en PC, y modo «Solo Wi-Fi» con aviso honesto en Android (Flet no permite detectar el tipo de red).
+- Blindaje de descargas: reintentos con clientes alternativos ante bloqueos de YouTube (403/429/«not a bot»), retardos suaves entre canciones, cookies.txt opcional en Opciones y botón «Reintentar solo fallidas» con el error exacto de cada canción (las playlists se descargan canción a canción; no se usa ignoreerrors para no perder ese error).
+- Audio y procesado (PC/Mac): formatos MP3 (bitrate 128/192/256/320), M4A, Opus, FLAC y WAV; recorte de silencios de los extremos; fundidos de 1-2 s; perfiles rápidos (Coche/USB, Móvil ligero, Máxima calidad); conversor por lotes de audios ya en disco; recortador manual mm:ss; verificación de integridad de cada archivo (tamaño y decodificación); BPM leído de la etiqueta cuando existe.
+- Biblioteca: escaneo con estadísticas (canciones, peso, duración, artistas top), favoritos con estrella y filtro, editor de etiquetas ID3 para MP3, detector de duplicados por título+artista con aviso al descargar y diálogo de limpieza, listas .m3u8 automáticas, sincronización de la biblioteca a USB (solo lo nuevo, nombres FAT32) e historial de descargas buscable por texto y estado.
+- Reproductor integrado: escucha tus descargas sin salir de la app (reproducir/pausar, siguiente/anterior, progreso, volumen, aleatorio, repetir, temporizador de apagado de 15/30/60 min), vista previa en streaming de 30 segundos de los resultados del buscador y editor de letras .lrc junto a cada canción.
+- Descubrimiento: buscador con filtro de duración, detector de enlaces en el portapapeles al abrir o volver a la app, enlaces de SoundCloud, Bandcamp y demás sitios soportados por yt-dlp, importación de listas .txt (enlaces o nombres de canciones) y copia de seguridad/restauración en JSON (ajustes, recientes, favoritos, historial y archive.txt).
+- Interfaz y diagnóstico: temas Oscuro/Claro/AMOLED y color de acento, modo compacto y atajos de teclado en PC (Ctrl+V, Ctrl+Enter, Espacio), panel «Comprobar sistema» (yt-dlp, ffmpeg, conexión, espacio, permiso de Android) y registro filtrable por errores/avisos, copiable y guardable en .txt.
+- Android: botón «Conceder acceso a archivos» junto al aviso de permisos, que abre directamente la pantalla de «Acceso a todos los archivos» y re-comprueba la carpeta al volver.
+
+### Changed
+- El antiguo formato «WebM» pasa a ser «Opus» convertido (los ajustes guardados se migran solos).
+- Todo el tráfico de descargas pasa por la cola, incluidos el buscador, las playlists recientes y los reintentos.
+
 ## [1.6.6] - 2026-12-28
 
 ### Fixed
