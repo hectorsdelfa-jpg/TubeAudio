@@ -391,11 +391,149 @@ def clean_youtube_url(url: str, download_playlist: bool = False):
             return f"https://www.youtube.com/playlist?list={list_id}", None
         raise DownloadError(
             "Ese enlace es de una lista de reproducción, no de una "
-            "canción suelta. Enciende la opción «Descargar la lista "
-            "entera» o pega el enlace de una canción."
+            "canción suelta. Pega el enlace de una canción o descarga "
+            "la lista entera."
         )
 
     return raw, None
+
+
+def classify_youtube_url(url: str) -> str:
+    """
+    Clasifica un enlace sin tocarlo: "playlist" (lista pura),
+    "song_with_list" (canción con lista pegada) o "song" (canción
+    suelta, y también cualquier cosa no reconocida).
+    """
+    raw = (url or "").strip()
+    try:
+        parsed = _urlparse(raw)
+        query = _parse_qs(parsed.query)
+    except Exception:
+        return "song"
+    host = (parsed.netloc or "").lower().split(":")[0]
+    if host and not any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in ("youtube.com", "youtu.be", "youtube-nocookie.com")
+    ):
+        return "song"
+    video_id = _extract_video_id(parsed, query)
+    list_id = (query.get("list") or [None])[0]
+    if video_id and list_id:
+        return "song_with_list"
+    if list_id:
+        return "playlist"
+    return "song"
+
+
+# ---------------------------------------------------------------------------
+# Limpieza de títulos y búsqueda (v1.6.3)
+# ---------------------------------------------------------------------------
+
+_JUNK_IN_BRACKETS = (
+    "official", "oficial", "video", "vídeo", "videoclip", "lyrics",
+    "letra", "lyric", "audio", "hd", "4k", "8k", "en vivo", "live",
+    "remaster", "visualizer", "clip",
+)
+_BRACKET_RE = _re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
+
+
+def clean_title(title: str) -> str:
+    """Quita la basura típica de YouTube: (Official Video), [HD]…"""
+    def _repl(match) -> str:
+        inner = match.group(1).lower()
+        return "" if any(p in inner for p in _JUNK_IN_BRACKETS) else match.group(0)
+
+    cleaned = _BRACKET_RE.sub(_repl, title or "")
+    cleaned = _re.sub(r"\s+", " ", cleaned).strip(" -–—|·")
+    return cleaned or (title or "").strip()
+
+
+_EMOJI_RE = _re.compile(
+    "[\U0001F000-\U0001FAFF☀-➿⬀-⯿️]"
+)
+_UNSAFE_FILENAME_RE = _re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def sanitize_filename(name: str, max_len: int = 120) -> str:
+    """
+    Nombre de archivo seguro en cualquier sistema (y en radios de
+    coche): título limpio, sin emojis ni caracteres conflictivos.
+    """
+    cleaned = _EMOJI_RE.sub("", clean_title(name or ""))
+    cleaned = _UNSAFE_FILENAME_RE.sub("", cleaned)
+    cleaned = _re.sub(r"\s+", " ", cleaned).strip(" .")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip(" .")
+    return cleaned or "audio"
+
+
+def format_duration(seconds) -> str:
+    """Segundos a m:ss (o h:mm:ss); cadena vacía si no se sabe."""
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if total < 0:
+        return ""
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def search_videos(query: str, limit: int = 5) -> list[dict]:
+    """
+    Busca en YouTube sin salir de la app (ytsearch de yt-dlp).
+    Devuelve [{title, channel, duration, thumbnail, url}].
+    """
+    text = (query or "").strip()
+    if not text:
+        raise DownloadError("Escribe algo para buscar.")
+    try:
+        import yt_dlp  # importación diferida a propósito
+    except ImportError as exc:
+        raise DownloadError(
+            "Falta la dependencia yt-dlp. Instala los requisitos con: "
+            "pip install -r requirements.txt"
+        ) from exc
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "noplaylist": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{text}", download=False)
+    except Exception as exc:
+        raise DownloadError(f"La búsqueda falló: {exc}") from exc
+    results: list[dict] = []
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        video_id = entry.get("id")
+        video_url = entry.get("url") or (
+            f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+        )
+        if not video_url:
+            continue
+        thumbs = entry.get("thumbnails") or []
+        thumbnail = entry.get("thumbnail") or (
+            thumbs[-1].get("url")
+            if thumbs and isinstance(thumbs[-1], dict)
+            else None
+        )
+        results.append(
+            {
+                "title": entry.get("title") or "Sin título",
+                "channel": entry.get("uploader") or entry.get("channel") or "",
+                "duration": entry.get("duration"),
+                "thumbnail": thumbnail,
+                "url": video_url,
+            }
+        )
+    return results
 
 
 def open_output_folder(folder) -> bool:
@@ -562,6 +700,92 @@ def save_quality_mode(value) -> None:
     _save_settings(data)
 
 
+def _load_bool_setting(key: str, default: bool) -> bool:
+    value = _load_settings().get(key)
+    return value if isinstance(value, bool) else default
+
+
+def _save_bool_setting(key: str, enabled: bool) -> None:
+    data = _load_settings()
+    data[key] = bool(enabled)
+    _save_settings(data)
+
+
+# Igualar volumen (solo escritorio: necesita ffmpeg). Activado por
+# defecto para que todas las canciones suenen al mismo nivel.
+DEFAULT_NORMALIZE_AUDIO = True
+
+
+def load_normalize_audio() -> bool:
+    """¿Igualar volumen? (clave normalize_audio de settings)."""
+    return _load_bool_setting("normalize_audio", DEFAULT_NORMALIZE_AUDIO)
+
+
+def save_normalize_audio(enabled: bool) -> None:
+    _save_bool_setting("normalize_audio", enabled)
+
+
+# Recortar partes sin música con SponsorBlock. Activado por defecto;
+# en Android se desactiva solo porque allí no hay ffmpeg para cortar.
+DEFAULT_REMOVE_NON_MUSIC = True
+
+
+def load_remove_non_music() -> bool:
+    """¿Recortar intros/outros? (clave remove_non_music)."""
+    return _load_bool_setting("remove_non_music", DEFAULT_REMOVE_NON_MUSIC)
+
+
+def save_remove_non_music(enabled: bool) -> None:
+    _save_bool_setting("remove_non_music", enabled)
+
+
+# Saltar canciones ya descargadas (archivo de control de yt-dlp al
+# sincronizar playlists). Activado por defecto.
+DEFAULT_SKIP_DOWNLOADED = True
+
+
+def load_skip_downloaded() -> bool:
+    """¿Saltar ya descargadas? (clave skip_downloaded)."""
+    return _load_bool_setting("skip_downloaded", DEFAULT_SKIP_DOWNLOADED)
+
+
+def save_skip_downloaded(enabled: bool) -> None:
+    _save_bool_setting("skip_downloaded", enabled)
+
+
+def archive_path() -> Path:
+    """Ruta del archivo de control de descargas (junto a settings)."""
+    return _SETTINGS_PATH.parent / "archive.txt"
+
+
+def load_recent_playlists() -> list[dict]:
+    """Playlists recientes guardadas: [{name, url}], máx. 5."""
+    value = _load_settings().get("recent_playlists")
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("url"), str)
+        ):
+            result.append({"name": item["name"], "url": item["url"]})
+    return result[:5]
+
+
+def save_recent_playlist(name: str, url: str) -> None:
+    """Anota una playlist descargada al frente de las recientes."""
+    url = (url or "").strip()
+    if not url:
+        return
+    recents = [r for r in load_recent_playlists() if r["url"] != url]
+    recents.insert(0, {"name": (name or "").strip() or url, "url": url})
+    data = _load_settings()
+    data["recent_playlists"] = recents[:5]
+    _save_settings(data)
+
+
 def get_output_dir() -> Path:
     """La carpeta a usar: la guardada por el usuario o la de por defecto."""
     return load_saved_output_dir() or default_output_dir()
@@ -593,6 +817,10 @@ def build_ydl_opts(
     android_quality: str | None = None,
     audio_format: str | None = None,
     quality_mode: str | None = None,
+    remove_non_music: bool = False,
+    download_archive: str | None = None,
+    outtmpl_override: str | None = None,
+    restrict_filenames: bool = False,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -612,11 +840,37 @@ def build_ydl_opts(
 
     opts: dict = {
         "format": "bestaudio/best",
-        "outtmpl": str(out_dir / "%(title)s.%(ext)s"),
+        "outtmpl": outtmpl_override or str(out_dir / "%(title)s.%(ext)s"),
         "noplaylist": not download_playlist,
         "quiet": True,
         "no_warnings": True,
     }
+    if download_archive:
+        opts["download_archive"] = str(download_archive)
+    if restrict_filenames:
+        opts["restrict_filenames"] = True
+    # Recorte de partes sin música (SponsorBlock): el PP de búsqueda va
+    # en after_filter y el de corte antes de los metadatos, como hace
+    # la línea de comandos de yt-dlp. Solo lo añade download() cuando
+    # hay ffmpeg (el corte lo hace ffmpeg).
+    sponsor_pp = (
+        {
+            "key": "SponsorBlock",
+            "categories": {"music_offtopic"},
+            "when": "after_filter",
+        }
+        if remove_non_music
+        else None
+    )
+    chapters_pp = (
+        {
+            "key": "ModifyChapters",
+            "remove_sponsor_segments": {"music_offtopic"},
+            "force_keyframes": False,
+        }
+        if remove_non_music
+        else None
+    )
     if fmt in ("m4a", "webm"):
         # Audio nativo sin recodificar: selector según formato y modo.
         # Con ffmpeg se añaden metadatos (y miniatura solo en M4A: en
@@ -625,17 +879,21 @@ def build_ydl_opts(
         resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
         if resolved_ffmpeg:
             opts["ffmpeg_location"] = resolved_ffmpeg
-            opts["postprocessors"] = [
-                {"key": "FFmpegMetadata", "add_metadata": True},
+            native_pps = [
+                pp for pp in (sponsor_pp, chapters_pp) if pp is not None
             ]
+            native_pps.append(
+                {"key": "FFmpegMetadata", "add_metadata": True}
+            )
             if fmt == "m4a":
                 opts["writethumbnail"] = True
-                opts["postprocessors"].append(
+                native_pps.append(
                     {
                         "key": "EmbedThumbnail",
                         "already_have_thumbnail": False,
                     }
                 )
+            opts["postprocessors"] = native_pps
     elif convert_to_mp3:
         # MP3 con ffmpeg: 192 kbps en máxima y 128 en ahorro cuando el
         # formato viene elegido; las llamadas antiguas sin formato
@@ -645,21 +903,29 @@ def build_ydl_opts(
         else:
             bitrate = QUALITIES[normalize_quality(quality)]
         opts["writethumbnail"] = True
-        opts["postprocessors"] = [
+        mp3_pps = [pp for pp in (sponsor_pp,) if pp is not None]
+        mp3_pps.append(
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
                 "preferredquality": bitrate,
-            },
-            {
-                "key": "FFmpegMetadata",
-                "add_metadata": True,
-            },
-            {
-                "key": "EmbedThumbnail",
-                "already_have_thumbnail": False,
-            },
-        ]
+            }
+        )
+        if chapters_pp is not None:
+            mp3_pps.append(chapters_pp)
+        mp3_pps.extend(
+            [
+                {
+                    "key": "FFmpegMetadata",
+                    "add_metadata": True,
+                },
+                {
+                    "key": "EmbedThumbnail",
+                    "already_have_thumbnail": False,
+                },
+            ]
+        )
+        opts["postprocessors"] = mp3_pps
         resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
         if resolved_ffmpeg:
             opts["ffmpeg_location"] = resolved_ffmpeg
@@ -704,6 +970,85 @@ def make_progress_hook(
 
 
 # ---------------------------------------------------------------------------
+# Post-proceso propio: nombres limpios e igualado de volumen
+# ---------------------------------------------------------------------------
+
+def _rename_cleaned(files: list[str]) -> list[str]:
+    """Renombra cada archivo a su nombre limpio (si no choca)."""
+    renamed: list[str] = []
+    for file_path in files:
+        path = Path(file_path)
+        new_stem = sanitize_filename(path.stem)
+        if new_stem and new_stem != path.stem:
+            target = path.with_name(new_stem + path.suffix)
+            if not target.exists():
+                try:
+                    path.rename(target)
+                    file_path = str(target)
+                except OSError:
+                    pass
+        renamed.append(file_path)
+    return renamed
+
+
+LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11"
+
+
+def _ffmpeg_binary(ffmpeg_location) -> str | None:
+    """Ruta del ejecutable ffmpeg a partir de find_ffmpeg()."""
+    if not ffmpeg_location:
+        return None
+    path = Path(str(ffmpeg_location))
+    if path.is_dir():
+        for name in ("ffmpeg", "ffmpeg.exe"):
+            candidate = path / name
+            if candidate.is_file():
+                return str(candidate)
+        return None
+    return str(path) if path.is_file() else None
+
+
+def _apply_loudnorm(file_path: str, ffmpeg_location, bitrate: str) -> bool:
+    """
+    Segunda pasada de ffmpeg con loudnorm sobre un MP3. Se hace así,
+    y no con postprocessor_args de yt-dlp, porque la clave genérica
+    "ffmpeg" de yt-dlp también inyectaría el filtro en los pasos de
+    metadatos y miniatura y los rompería (comprobado en su código).
+    Si algo falla, el archivo original queda intacto.
+    """
+    binary = _ffmpeg_binary(ffmpeg_location)
+    if binary is None:
+        return False
+    import subprocess
+
+    source = Path(file_path)
+    tmp = source.with_name(source.stem + ".loudnorm" + source.suffix)
+    cmd = [
+        binary, "-y", "-i", str(source),
+        "-af", LOUDNORM_FILTER,
+        "-c:a", "libmp3lame", "-b:a", f"{bitrate}k",
+        str(tmp),
+    ]
+    try:
+        kwargs: dict = {"capture_output": True, "timeout": 1800}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0
+            )
+        result = subprocess.run(cmd, **kwargs)
+        if result.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+            tmp.replace(source)
+            return True
+    except Exception:
+        pass
+    try:
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Descarga
 # ---------------------------------------------------------------------------
 
@@ -717,6 +1062,10 @@ def download(
     android_quality: str | None = None,
     audio_format: str | None = None,
     quality_mode: str | None = None,
+    normalize_audio: bool | None = None,
+    remove_non_music: bool | None = None,
+    skip_downloaded: bool | None = None,
+    usb_drive: str | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -774,6 +1123,58 @@ def download(
             "sin recodificar."
         )
 
+    # Ajustes con memoria: si la llamada no los trae, se leen de
+    # settings.json (la UI los guarda al tocar los interruptores).
+    normalize = (
+        load_normalize_audio()
+        if normalize_audio is None
+        else bool(normalize_audio)
+    )
+    remove_nm = (
+        load_remove_non_music()
+        if remove_non_music is None
+        else bool(remove_non_music)
+    )
+    skip_dl = (
+        load_skip_downloaded()
+        if skip_downloaded is None
+        else bool(skip_downloaded)
+    )
+    # SponsorBlock corta con ffmpeg: sin ffmpeg (Android) se
+    # desactiva solo y la descarga sigue igual.
+    effective_remove_nm = bool(
+        remove_nm and resolved_ffmpeg is not None and not is_android()
+    )
+    archive = (
+        str(archive_path()) if (skip_dl and download_playlist) else None
+    )
+
+    # Destino USB (solo Windows, modo coche): MP3 192, nombres
+    # seguros y, en playlists, subcarpeta con las pistas numeradas.
+    usb_letter: str | None = None
+    outtmpl_override: str | None = None
+    restrict_names = False
+    if usb_drive is not None:
+        usb_letter = str(usb_drive).strip().upper().rstrip(":")
+        if (
+            len(usb_letter) != 1
+            or not usb_letter.isalpha()
+            or usb_letter == "C"
+        ):
+            raise DownloadError("Destino USB no válido.")
+        if resolved_ffmpeg is None:
+            raise DownloadError(ffmpeg_missing_message())
+        fmt = "mp3"
+        convert_to_mp3 = True
+        restrict_names = True
+        if download_playlist:
+            outtmpl_override = (
+                f"{usb_letter}:/%(playlist_title)s/"
+                "%(playlist_index)02d - %(title)s.%(ext)s"
+            )
+        else:
+            outtmpl_override = f"{usb_letter}:/%(title)s.%(ext)s"
+
     try:
         import yt_dlp  # importación diferida a propósito
     except ImportError as exc:
@@ -782,7 +1183,12 @@ def download(
             "pip install -r requirements.txt"
         ) from exc
 
-    out_dir = Path(output_dir).expanduser() if output_dir else default_output_dir()
+    if usb_letter is not None:
+        out_dir = Path(f"{usb_letter}:/")
+    elif output_dir:
+        out_dir = Path(output_dir).expanduser()
+    else:
+        out_dir = default_output_dir()
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -817,7 +1223,11 @@ def download(
         convert_to_mp3=convert_to_mp3,
         android_quality=android_quality,
         audio_format=None if is_android() else fmt,
-        quality_mode=quality_mode,
+        quality_mode="max" if usb_letter is not None else quality_mode,
+        remove_non_music=effective_remove_nm,
+        download_archive=archive,
+        outtmpl_override=outtmpl_override,
+        restrict_filenames=restrict_names,
     )
 
     try:
@@ -826,9 +1236,11 @@ def download(
     except Exception as exc:  # yt-dlp lanza varios tipos; se normaliza aquí
         raise DownloadError(f"No se pudo completar la descarga: {exc}") from exc
 
+    playlist_title = ""
     if isinstance(info, dict):
         entries = info.get("entries")
         if isinstance(entries, list):
+            playlist_title = str(info.get("title", ""))
             titles.extend(
                 str(e.get("title", "")) for e in entries if isinstance(e, dict)
             )
@@ -852,6 +1264,25 @@ def download(
         for pattern in patterns:
             collected_files.extend(str(p) for p in sorted(out_dir.glob(pattern)))
 
+    # Nombres limpios en todas las plataformas (sin basura de
+    # YouTube, sin emojis ni caracteres conflictivos).
+    collected_files = _rename_cleaned(collected_files)
+
+    # Igualar volumen (solo escritorio y solo MP3, que es donde hay
+    # ffmpeg y recodificación): segunda pasada con loudnorm. Si la
+    # pasada falla, se queda el archivo tal cual.
+    if normalize and convert_to_mp3 and collected_files:
+        if on_progress is not None:
+            on_progress("processing", None, "Igualando el volumen…")
+        loudnorm_bitrate = (
+            MP3_BITRATES[normalize_quality_mode(quality_mode)]
+            if audio_format
+            else QUALITIES[normalize_quality(quality)]
+        )
+        for file_path in collected_files:
+            if file_path.lower().endswith(".mp3"):
+                _apply_loudnorm(file_path, resolved_ffmpeg, loudnorm_bitrate)
+
     if on_progress is not None:
         if convert_to_mp3:
             on_progress("finished", 100.0, "Descarga completada.")
@@ -860,7 +1291,7 @@ def download(
             on_progress("finished", 100.0, format_note)
 
     return DownloadResult(
-        title=titles[0] if titles else "",
+        title=playlist_title or (titles[0] if titles else ""),
         files=collected_files,
         output_dir=str(out_dir),
         playlist_count=playlist_count,
