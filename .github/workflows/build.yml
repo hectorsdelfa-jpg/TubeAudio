@@ -84,18 +84,34 @@ jobs:
       - name: Build Windows app with flet build
         run: flet build windows -v
 
-      # Verificación obligatoria (v3.0.0): el artefacto de Windows
-      # debe contener AMBOS binarios; si no, el trabajo falla aquí
-      # y la release no sale coja.
+      # Copia suelta junto al ejecutable (v3.0.0): flet build
+      # empaqueta la app (con src/bin) dentro de
+      # data/flutter_assets/app.zip, así que en build\windows no
+      # quedan ffmpeg.exe / ffprobe.exe sueltos y la primera
+      # verificación falló buscándolos así. Se dejan también en
+      # build\windows\bin\: get_ffmpeg_dir() busca junto al
+      # ejecutable y en su carpeta bin/, y la verificación puede
+      # comprobar una ruta exacta.
+      - name: Copy ffmpeg + ffprobe next to the executable
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path build\windows\bin | Out-Null
+          Copy-Item src\bin\ffmpeg.exe build\windows\bin\ffmpeg.exe -Force
+          Copy-Item src\bin\ffprobe.exe build\windows\bin\ffprobe.exe -Force
+          Get-ChildItem build\windows\bin
+
+      # Verificación obligatoria (v3.0.0): ambos binarios deben
+      # estar en la ruta exacta junto al ejecutable; si falta
+      # alguno, el trabajo falla aquí y la release no sale coja.
       - name: Verify ffmpeg + ffprobe are inside the Windows build
         shell: powershell
         run: |
-          $ffmpeg = Get-ChildItem -Recurse -Filter ffmpeg.exe build\windows -ErrorAction SilentlyContinue | Select-Object -First 1
-          $ffprobe = Get-ChildItem -Recurse -Filter ffprobe.exe build\windows -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $ffmpeg) { throw "ffmpeg.exe NO esta dentro del build de Windows" }
-          if (-not $ffprobe) { throw "ffprobe.exe NO esta dentro del build de Windows" }
-          Write-Host "ffmpeg incluido: $($ffmpeg.FullName)"
-          Write-Host "ffprobe incluido: $($ffprobe.FullName)"
+          $ffmpeg = "build\windows\bin\ffmpeg.exe"
+          $ffprobe = "build\windows\bin\ffprobe.exe"
+          if (-not (Test-Path $ffmpeg)) { throw "ffmpeg.exe NO esta dentro del build de Windows" }
+          if (-not (Test-Path $ffprobe)) { throw "ffprobe.exe NO esta dentro del build de Windows" }
+          Write-Host "ffmpeg incluido: $((Resolve-Path $ffmpeg).Path)"
+          Write-Host "ffprobe incluido: $((Resolve-Path $ffprobe).Path)"
 
       - name: Zip the Windows build
         shell: powershell
@@ -160,14 +176,31 @@ jobs:
       - name: Build macOS app with flet build
         run: flet build macos -v
 
-      # Verificación obligatoria (v3.0.0): la .app debe contener
-      # AMBOS binarios; si falta alguno, el trabajo falla aquí.
+      # Copia suelta dentro de la .app (v3.0.0): igual que en
+      # Windows, flet build empaqueta la app (con src/bin) dentro
+      # de un app.zip y los binarios no quedan sueltos. Se dejan
+      # también en Contents/MacOS/bin/, una de las rutas que
+      # busca get_ffmpeg_dir() (junto al ejecutable y en su
+      # carpeta bin/).
+      - name: Copy ffmpeg + ffprobe inside the .app
+        run: |
+          APP_PATH="$(ls -d build/macos/*.app | head -n 1)"
+          mkdir -p "$APP_PATH/Contents/MacOS/bin"
+          cp src/bin/ffmpeg "$APP_PATH/Contents/MacOS/bin/ffmpeg"
+          cp src/bin/ffprobe "$APP_PATH/Contents/MacOS/bin/ffprobe"
+          chmod +x "$APP_PATH/Contents/MacOS/bin/ffmpeg" "$APP_PATH/Contents/MacOS/bin/ffprobe"
+          ls -la "$APP_PATH/Contents/MacOS/bin"
+
+      # Verificación obligatoria (v3.0.0): ambos binarios deben
+      # estar en la ruta exacta dentro de la .app; si falta
+      # alguno, el trabajo falla aquí.
       - name: Verify ffmpeg + ffprobe are inside the macOS build
         run: |
-          FFMPEG_FOUND="$(find build/macos -name ffmpeg -type f | head -n 1)"
-          FFPROBE_FOUND="$(find build/macos -name ffprobe -type f | head -n 1)"
-          if [ -z "$FFMPEG_FOUND" ]; then echo "ffmpeg NO esta dentro del build de macOS"; exit 1; fi
-          if [ -z "$FFPROBE_FOUND" ]; then echo "ffprobe NO esta dentro del build de macOS"; exit 1; fi
+          APP_PATH="$(ls -d build/macos/*.app | head -n 1)"
+          FFMPEG_FOUND="$APP_PATH/Contents/MacOS/bin/ffmpeg"
+          FFPROBE_FOUND="$APP_PATH/Contents/MacOS/bin/ffprobe"
+          if [ ! -f "$FFMPEG_FOUND" ]; then echo "ffmpeg NO esta dentro del build de macOS"; exit 1; fi
+          if [ ! -f "$FFPROBE_FOUND" ]; then echo "ffprobe NO esta dentro del build de macOS"; exit 1; fi
           echo "ffmpeg incluido: $FFMPEG_FOUND"
           echo "ffprobe incluido: $FFPROBE_FOUND"
 
