@@ -35,9 +35,19 @@ module = "main"
 # Android guarda el audio en su formato original (ver README).
 
 [tool.flet.android]
-# Permisos habituales para guardar en la carpeta de descargas del móvil.
-permission.internet = true
-permission.storage = true
+# Permisos que Flet 0.28.3 escribe en el AndroidManifest.xml al
+# compilar (tabla tool.flet.android.permission con los nombres
+# completos): internet para descargar y acceso al almacenamiento
+# para poder guardar en la carpeta pública Música.
+# MANAGE_EXTERNAL_STORAGE exige además que el usuario active
+# «Acceso a todos los archivos» para la app en Ajustes; sin eso,
+# la app usa su carpeta interna, que nunca falla.
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.MANAGE_EXTERNAL_STORAGE" = true
+"android.permission.READ_MEDIA_AUDIO" = true
+"android.permission.WRITE_EXTERNAL_STORAGE" = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]
