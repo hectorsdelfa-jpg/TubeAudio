@@ -84,6 +84,7 @@ def _build_ui(page: ft.Page) -> None:
         format_duration,
         format_size,
         get_output_dir,
+        get_stream_url,
         is_android,
         is_android_internal_folder,
         library_stats,
@@ -880,6 +881,12 @@ def _build_ui(page: ft.Page) -> None:
                         ft.Text(meta, size=12),
                     ],
                     spacing=2, expand=True,
+                ),
+                ft.IconButton(
+                    ft.Icons.PLAY_CIRCLE, icon_size=26,
+                    tooltip="Vista previa (30 s)",
+                    on_click=lambda _e, it=dict(item):
+                        play_stream_preview(it),
                 ),
                 ft.ElevatedButton(
                     "Descargar", icon=ft.Icons.DOWNLOAD,
@@ -2064,6 +2071,369 @@ def _build_ui(page: ft.Page) -> None:
     )
 
     # ------------------------------------------------------------------
+    # Reproductor integrado (Bloque 4): mini-player con cola de la
+    # biblioteca, aleatorio/repetir, vista previa en streaming de
+    # 30 s, letras .lrc y temporizador de apagado.
+    # ------------------------------------------------------------------
+    player_state: dict = {
+        "queue": [], "index": -1, "current": None, "title": "",
+        "stream": False, "playing": False, "duration_ms": 0,
+        "shuffle": False, "loop": False, "sleep_deadline": None,
+        "preview_token": 0,
+    }
+    audio_player = ft.Audio(src="", autoplay=False, volume=1.0)
+    page.overlay.append(audio_player)
+
+    player_title = ft.Text(
+        "Sin reproducción", size=13, weight=ft.FontWeight.BOLD
+    )
+    player_time = ft.Text("0:00 / 0:00", size=11)
+    player_slider = ft.Slider(min=0, max=1000, value=0)
+    player_play_button = ft.IconButton(
+        ft.Icons.PLAY_ARROW, icon_size=32
+    )
+    player_volume = ft.Slider(min=0, max=100, value=100, width=110)
+    shuffle_button = ft.IconButton(ft.Icons.SHUFFLE, icon_size=20)
+    loop_button = ft.IconButton(ft.Icons.REPEAT, icon_size=20)
+    sleep_dropdown = ft.Dropdown(
+        label="Apagar en",
+        value="0",
+        width=140,
+        options=[
+            ft.dropdown.Option("0", "Sin límite"),
+            ft.dropdown.Option("15", "15 min"),
+            ft.dropdown.Option("30", "30 min"),
+            ft.dropdown.Option("60", "60 min"),
+        ],
+    )
+    lyrics_field = ft.TextField(
+        label="Letra (formato .lrc: [mm:ss] por línea, o texto)",
+        multiline=True, min_lines=8, max_lines=12,
+    )
+    lyrics_dialog = ft.AlertDialog(
+        title=ft.Text("Letra de la canción"),
+        content=ft.Column([lyrics_field], tight=True, width=360),
+        actions=[
+            ft.TextButton("Cerrar"),
+            ft.TextButton("Guardar letra"),
+        ],
+    )
+    lyrics_dialog.actions[0].on_click = (
+        lambda _e: page.close(lyrics_dialog)
+    )
+    lyrics_dialog.actions[1].on_click = lambda _e: _save_lyrics()
+
+    def _fmt_ms(ms) -> str:
+        return format_duration((ms or 0) / 1000) or "0:00"
+
+    def _player_refresh() -> None:
+        player_title.value = (
+            player_state["title"] or "Sin reproducción"
+        )
+        player_play_button.icon = (
+            ft.Icons.PAUSE
+            if player_state["playing"]
+            else ft.Icons.PLAY_ARROW
+        )
+        shuffle_button.icon_color = (
+            GREEN if player_state["shuffle"] else None
+        )
+        loop_button.icon_color = (
+            GREEN if player_state["loop"] else None
+        )
+        page.update()
+
+    def _play_current() -> None:
+        try:
+            audio_player.play()
+            player_state["playing"] = True
+        except Exception:
+            pass
+        _player_refresh()
+
+    def play_library_file(path: str) -> None:
+        entries = library_state.get("entries") or scan_library(
+            state["folder"]
+        )
+        queue = [e["path"] for e in entries]
+        if path not in queue:
+            queue = [path]
+        player_state["queue"] = queue
+        player_state["index"] = queue.index(path)
+        player_state["stream"] = False
+        player_state["current"] = path
+        tags = read_audio_tags(path)
+        player_state["title"] = (
+            tags.get("title") or Path(path).stem
+        )
+        audio_player.src = path
+        page.update()
+        _play_current()
+
+    def _play_queue_at(index: int) -> None:
+        queue = player_state["queue"]
+        if not queue:
+            return
+        index %= len(queue)
+        play_library_file(queue[index])
+
+    def _next_track(auto: bool = False) -> None:
+        queue = player_state["queue"]
+        if not queue:
+            return
+        if player_state["shuffle"] and len(queue) > 1:
+            import random as _random
+
+            index = player_state["index"]
+            while index == player_state["index"]:
+                index = _random.randrange(len(queue))
+            _play_queue_at(index)
+            return
+        next_index = player_state["index"] + 1
+        if next_index >= len(queue):
+            if player_state["loop"] or not auto:
+                _play_queue_at(0)
+            else:
+                player_state["playing"] = False
+                _player_refresh()
+            return
+        _play_queue_at(next_index)
+
+    def _prev_track() -> None:
+        _play_queue_at(player_state["index"] - 1)
+
+    def _toggle_play(_event=None) -> None:
+        if player_state["playing"]:
+            try:
+                audio_player.pause()
+            except Exception:
+                pass
+            player_state["playing"] = False
+            _player_refresh()
+        elif player_state["current"] or player_state["stream"]:
+            try:
+                audio_player.resume()
+                player_state["playing"] = True
+            except Exception:
+                _play_current()
+            _player_refresh()
+
+    player_play_button.on_click = _toggle_play
+
+    def _on_player_state(event) -> None:
+        state_value = str(getattr(event, "state", "")).lower()
+        if "playing" in state_value:
+            player_state["playing"] = True
+        elif "completed" in state_value:
+            player_state["playing"] = False
+            if player_state["loop"] and not player_state["stream"]:
+                _play_queue_at(player_state["index"])
+                return
+            if not player_state["stream"]:
+                _next_track(auto=True)
+                return
+        elif "paused" in state_value or "stopped" in state_value:
+            player_state["playing"] = False
+        _player_refresh()
+
+    audio_player.on_state_changed = _on_player_state
+
+    def _on_player_position(event) -> None:
+        position = getattr(event, "position", 0) or 0
+        duration = player_state["duration_ms"]
+        if duration:
+            player_slider.value = min(
+                1000, position * 1000 / duration
+            )
+        player_time.value = (
+            f"{_fmt_ms(position)} / {_fmt_ms(duration)}"
+        )
+        page.update()
+
+    audio_player.on_position_changed = _on_player_position
+
+    def _on_player_duration(event) -> None:
+        player_state["duration_ms"] = (
+            getattr(event, "duration", 0) or 0
+        )
+        page.update()
+
+    audio_player.on_duration_changed = _on_player_duration
+
+    def _on_seek_end(_event) -> None:
+        duration = player_state["duration_ms"]
+        if duration:
+            try:
+                audio_player.seek(
+                    int(duration * (player_slider.value or 0) / 1000)
+                )
+            except Exception:
+                pass
+
+    player_slider.on_change_end = _on_seek_end
+    player_volume.on_change = lambda e: setattr(
+        audio_player, "volume", (e.control.value or 0) / 100
+    )
+
+    def _toggle_shuffle(_event=None) -> None:
+        player_state["shuffle"] = not player_state["shuffle"]
+        _player_refresh()
+
+    shuffle_button.on_click = _toggle_shuffle
+
+    def _toggle_loop(_event=None) -> None:
+        player_state["loop"] = not player_state["loop"]
+        _player_refresh()
+
+    loop_button.on_click = _toggle_loop
+
+    def _on_sleep_change(_event) -> None:
+        minutes = int(sleep_dropdown.value or 0)
+        if minutes:
+            player_state["sleep_deadline"] = (
+                time.time() + minutes * 60
+            )
+            log(f"🌙 Temporizador: la reproducción se parará "
+                f"en {minutes} minutos.")
+        else:
+            player_state["sleep_deadline"] = None
+        page.update()
+
+    sleep_dropdown.on_change = _on_sleep_change
+
+    def _sleep_loop() -> None:
+        while True:
+            time.sleep(5)
+            deadline = player_state.get("sleep_deadline")
+            if deadline and time.time() >= deadline:
+                player_state["sleep_deadline"] = None
+                sleep_dropdown.value = "0"
+                try:
+                    audio_player.pause()
+                except Exception:
+                    pass
+                player_state["playing"] = False
+                log("🌙 Temporizador cumplido: reproducción "
+                    "detenida.")
+                _player_refresh()
+
+    threading.Thread(target=_sleep_loop, daemon=True).start()
+
+    def play_stream_preview(item: dict) -> None:
+        player_state["preview_token"] += 1
+        token = player_state["preview_token"]
+        log(f"▶️ Preparando vista previa: {item['title']}…")
+
+        def worker() -> None:
+            stream_url = get_stream_url(item["url"])
+            if not stream_url:
+                log("⚠️ No se pudo obtener la vista previa "
+                    "de esa canción.")
+                return
+            player_state["stream"] = True
+            player_state["current"] = None
+            player_state["title"] = (
+                f"Vista previa: {item['title']}"
+            )
+            audio_player.src = stream_url
+            page.update()
+            _play_current()
+
+            def stop_preview() -> None:
+                if player_state["preview_token"] == token \
+                        and player_state["stream"]:
+                    try:
+                        audio_player.pause()
+                    except Exception:
+                        pass
+                    player_state["playing"] = False
+                    log("⏱ Vista previa de 30 segundos "
+                        "terminada. Descarga la canción para "
+                        "escucharla entera.")
+                    _player_refresh()
+
+            timer = threading.Timer(30, stop_preview)
+            timer.daemon = True
+            timer.start()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _lyrics_path() -> Optional[Path]:
+        current = player_state.get("current")
+        if not current:
+            return None
+        return Path(current).with_suffix(".lrc")
+
+    def _open_lyrics(_event=None) -> None:
+        target = _lyrics_path()
+        if target is None:
+            log("🎤 Las letras son para canciones descargadas: "
+                "reproduce una de tu biblioteca primero.")
+            return
+        lyrics_field.value = (
+            target.read_text(encoding="utf-8", errors="replace")
+            if target.is_file()
+            else ""
+        )
+        page.open(lyrics_dialog)
+        page.update()
+
+    def _save_lyrics() -> None:
+        target = _lyrics_path()
+        page.close(lyrics_dialog)
+        if target is None:
+            return
+        try:
+            target.write_text(
+                lyrics_field.value or "", encoding="utf-8"
+            )
+            log(f"🎤 Letra guardada junto a la canción: "
+                f"{target.name}")
+        except OSError as exc:
+            log(f"⚠️ No se pudo guardar la letra: {exc}")
+        page.update()
+
+    player_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Row([
+                    ft.Icon(ft.Icons.HEADPHONES, color=GREEN),
+                    player_title,
+                ]),
+                ft.Row([
+                    ft.IconButton(
+                        ft.Icons.SKIP_PREVIOUS,
+                        on_click=lambda _e: _prev_track(),
+                    ),
+                    player_play_button,
+                    ft.IconButton(
+                        ft.Icons.SKIP_NEXT,
+                        on_click=lambda _e: _next_track(),
+                    ),
+                    shuffle_button,
+                    loop_button,
+                    ft.IconButton(
+                        ft.Icons.LYRICS,
+                        tooltip="Letra (.lrc)",
+                        on_click=_open_lyrics,
+                    ),
+                ]),
+                ft.Row([player_slider, player_time]),
+                ft.Row([
+                    ft.Icon(ft.Icons.VOLUME_UP, size=18),
+                    player_volume,
+                    sleep_dropdown,
+                ]),
+            ],
+            spacing=4,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=14,
+    )
+
+    # ------------------------------------------------------------------
     # Biblioteca e historial (Bloque 3): lista de canciones de la
     # carpeta con favoritos, editor de etiquetas, duplicados,
     # estadísticas, .m3u8 e historial buscable.
@@ -2072,6 +2442,7 @@ def _build_ui(page: ft.Page) -> None:
     library_stats_text = ft.Text("", size=12)
     library_state: dict = {
         "entries": [], "delete_path": None, "edit_path": None,
+        "fav_only": False,
     }
     history_column = ft.Column([], spacing=4)
     history_search_field = ft.TextField(
@@ -2138,8 +2509,12 @@ def _build_ui(page: ft.Page) -> None:
     def refresh_library() -> None:
         def worker() -> None:
             entries = scan_library(state["folder"])
-            library_state["entries"] = entries
             favorites = set(load_favorites())
+            if library_state.get("fav_only"):
+                entries = [
+                    e for e in entries if e["path"] in favorites
+                ]
+            library_state["entries"] = entries
             stats = library_stats(state["folder"])
             rows = []
             for entry in entries[:60]:
@@ -2163,6 +2538,12 @@ def _build_ui(page: ft.Page) -> None:
                                 ft.Text(subtitle, size=11),
                             ],
                             expand=True, spacing=0,
+                        ),
+                        ft.IconButton(
+                            ft.Icons.PLAY_CIRCLE, icon_size=19,
+                            tooltip="Escuchar",
+                            on_click=lambda _e, p=path:
+                                play_library_file(p),
                         ),
                         ft.IconButton(
                             ft.Icons.EDIT, icon_size=17,
@@ -2216,6 +2597,12 @@ def _build_ui(page: ft.Page) -> None:
 
     def _toggle_fav(path: str) -> None:
         toggle_favorite(path)
+        refresh_library()
+
+    def _toggle_fav_filter() -> None:
+        library_state["fav_only"] = not library_state.get(
+            "fav_only"
+        )
         refresh_library()
 
     def _open_file_folder(path: str) -> None:
@@ -2396,6 +2783,10 @@ def _build_ui(page: ft.Page) -> None:
                         "Actualizar",
                         icon=ft.Icons.REFRESH,
                         on_click=lambda _e: refresh_library(),
+                    ),
+                    ft.TextButton(
+                        "⭐ Solo favoritos",
+                        on_click=lambda _e: _toggle_fav_filter(),
                     ),
                     ft.TextButton(
                         "Buscar duplicados",
@@ -2592,6 +2983,7 @@ def _build_ui(page: ft.Page) -> None:
                 ],
             ),
             queue_card,
+            player_card,
             library_card,
             history_card,
             step_card(
