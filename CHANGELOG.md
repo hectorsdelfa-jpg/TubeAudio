@@ -3,6 +3,13 @@
 ## [1.6.3] - 2026-12-28
 
 ### Added
+- Playlists inteligentes: desaparece el interruptor de lista. Si el enlace es una playlist pura se descarga entera; si es una canción con lista pegada, la app pregunta «Solo esta canción» o «Playlist entera»; si es una canción suelta, descarga directa.
+- Búsqueda dentro de la app: busca en YouTube sin salir a copiar enlaces, con los 5 primeros resultados (miniatura, canal y duración) y botón «Descargar» en cada uno, respetando los ajustes de formato/calidad de cada plataforma.
+- Nombres de archivo limpios en todas las plataformas: se quita la basura típica de YouTube —(Official Video), [Lyrics], (En Vivo), [HD]…— y se eliminan emojis y caracteres conflictivos (pensado también para radios de coche).
+- «Igualar volumen» (solo PC, activado por defecto): segunda pasada de ffmpeg con loudnorm (-14 LUFS) tras convertir a MP3, para que todas las canciones suenen al mismo volumen.
+- «Recortar partes sin música (intros/outros)» (activado por defecto): SponsorBlock con la categoría music_offtopic (SponsorBlock + ModifyChapters). En Android se desactiva solo porque allí no hay ffmpeg para cortar, sin romper la descarga.
+- «Saltar canciones ya descargadas» (activado por defecto): al descargar playlists se usa el archivo de control ~/.tubeaudio/archive.txt para no bajar dos veces la misma canción, y la tarjeta «Opciones» guarda las playlists recientes con botón «Sincronizar» en un clic.
+- Sincronizar al USB del coche (solo Windows): interruptor en la pestaña «Formatear USB» para descargar directamente al USB elegido en MP3 192 con nombres limpios; las playlists crean su carpeta con las pistas numeradas (01 - Título.mp3). Nunca usa la unidad C:.
 - Enlaces de YouTube Music: se aceptan canciones, álbumes y listas de music.youtube.com; la limpieza conserva solo el vídeo y la lista y elimina parámetros basura (si=, feature=, etc.). Los dominios que no son de YouTube ya no se reescriben.
 - En PC, selector de formato y calidad en la pestaña «Música»: formato MP3 (192 kbps en máxima calidad, 128 en ahorro de espacio), M4A o WebM/Opus con el audio original de YouTube sin recodificar (con metadatos, y miniatura en M4A), y modo «Máxima calidad» / «Ahorro de espacio». La elección se guarda en settings.json (claves audio_format y quality_mode) y se recupera al reabrir la app. Sustituye a las antiguas tarjetas de 320/192/128.
 - En Android, interfaz táctil propia: sin pestañas ni selectores de MP3, selector de calidad del audio original (máxima o ligera), controles más grandes y botón «DESCARGAR MÚSICA». El formato de escritorio se ignora en Android: se sigue guardando el audio original sin ffmpeg.
