@@ -57,6 +57,40 @@ def normalize_android_quality(quality: str | None) -> str:
     """'max' o 'light'; cualquier otra cosa cae en la máxima."""
     return quality if quality in ANDROID_FORMATS else ANDROID_QUALITY_MAX
 
+
+# Formato y modo de calidad en escritorio (v1.6.3): MP3 convertido con
+# ffmpeg (192 kbps en máxima, 128 en ahorro), o el audio nativo M4A /
+# WebM de YouTube sin recodificar, con su selector según el modo.
+AUDIO_FORMATS = ("mp3", "m4a", "webm")
+QUALITY_MODES = ("max", "save")
+DEFAULT_AUDIO_FORMAT = "mp3"
+DEFAULT_QUALITY_MODE = "max"
+MP3_BITRATES = {"max": "192", "save": "128"}
+NATIVE_SELECTORS = {
+    ("m4a", "max"): "bestaudio[ext=m4a]/bestaudio",
+    ("m4a", "save"): (
+        "bestaudio[ext=m4a][abr<=96]/worstaudio[ext=m4a]"
+        "/bestaudio[abr<=96]/bestaudio"
+    ),
+    ("webm", "max"): "bestaudio[ext=webm]/bestaudio",
+    ("webm", "save"): (
+        "bestaudio[ext=webm][abr<=96]/worstaudio[ext=webm]"
+        "/bestaudio[abr<=96]/bestaudio"
+    ),
+}
+
+
+def normalize_audio_format(value) -> str:
+    """'mp3', 'm4a' o 'webm'; cualquier otra cosa cae en 'mp3'."""
+    fmt = str(value or "").strip().lower()
+    return fmt if fmt in AUDIO_FORMATS else DEFAULT_AUDIO_FORMAT
+
+
+def normalize_quality_mode(value) -> str:
+    """'max' o 'save'; cualquier otra cosa cae en 'max'."""
+    mode = str(value or "").strip().lower()
+    return mode if mode in QUALITY_MODES else DEFAULT_QUALITY_MODE
+
 # Callback de progreso: recibe (estado, porcentaje | None, texto)
 # estado: "downloading" | "processing" | "finished" | "error"
 ProgressCallback = Callable[[str, Optional[float], str], None]
@@ -325,6 +359,16 @@ def clean_youtube_url(url: str, download_playlist: bool = False):
     except Exception:
         return raw, None
 
+    # Solo se reescriben enlaces de YouTube (youtube.com y sus
+    # subdominios como music. o m., youtu.be, youtube-nocookie.com):
+    # cualquier otro dominio se deja tal cual para yt-dlp.
+    host = (parsed.netloc or "").lower().split(":")[0]
+    if host and not any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in ("youtube.com", "youtu.be", "youtube-nocookie.com")
+    ):
+        return raw, None
+
     video_id = _extract_video_id(parsed, query)
     list_id = (query.get("list") or [None])[0]
     if not list_id and (parsed.path or "").startswith("/playlist"):
@@ -494,6 +538,30 @@ def save_auto_update(enabled: bool) -> None:
     _save_settings(data)
 
 
+def load_audio_format() -> str:
+    """Formato de escritorio guardado (clave audio_format)."""
+    return normalize_audio_format(_load_settings().get("audio_format"))
+
+
+def save_audio_format(value) -> None:
+    """Guarda el formato elegido (mp3/m4a/webm)."""
+    data = _load_settings()
+    data["audio_format"] = normalize_audio_format(value)
+    _save_settings(data)
+
+
+def load_quality_mode() -> str:
+    """Modo de calidad guardado (clave quality_mode)."""
+    return normalize_quality_mode(_load_settings().get("quality_mode"))
+
+
+def save_quality_mode(value) -> None:
+    """Guarda el modo de calidad elegido (max/save)."""
+    data = _load_settings()
+    data["quality_mode"] = normalize_quality_mode(value)
+    _save_settings(data)
+
+
 def get_output_dir() -> Path:
     """La carpeta a usar: la guardada por el usuario o la de por defecto."""
     return load_saved_output_dir() or default_output_dir()
@@ -523,6 +591,8 @@ def build_ydl_opts(
     ffmpeg_location: Optional[str] = None,
     convert_to_mp3: bool = True,
     android_quality: str | None = None,
+    audio_format: str | None = None,
+    quality_mode: str | None = None,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -537,7 +607,8 @@ def build_ydl_opts(
       aunque la URL pertenezca a una lista (noplaylist=True).
     """
     out_dir = Path(output_dir).expanduser()
-    bitrate = QUALITIES[normalize_quality(quality)]
+    fmt = normalize_audio_format(audio_format) if audio_format else None
+    mode = normalize_quality_mode(quality_mode)
 
     opts: dict = {
         "format": "bestaudio/best",
@@ -546,13 +617,33 @@ def build_ydl_opts(
         "quiet": True,
         "no_warnings": True,
     }
-    if not convert_to_mp3:
-        # Android sin ffmpeg: audio original con el selector de la
-        # calidad elegida (máxima o ligera), sin postprocesado.
-        opts["format"] = ANDROID_FORMATS[
-            normalize_android_quality(android_quality)
-        ]
-    if convert_to_mp3:
+    if fmt in ("m4a", "webm"):
+        # Audio nativo sin recodificar: selector según formato y modo.
+        # Con ffmpeg se añaden metadatos (y miniatura solo en M4A: en
+        # WebM no se incrusta de forma fiable).
+        opts["format"] = NATIVE_SELECTORS[(fmt, mode)]
+        resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
+        if resolved_ffmpeg:
+            opts["ffmpeg_location"] = resolved_ffmpeg
+            opts["postprocessors"] = [
+                {"key": "FFmpegMetadata", "add_metadata": True},
+            ]
+            if fmt == "m4a":
+                opts["writethumbnail"] = True
+                opts["postprocessors"].append(
+                    {
+                        "key": "EmbedThumbnail",
+                        "already_have_thumbnail": False,
+                    }
+                )
+    elif convert_to_mp3:
+        # MP3 con ffmpeg: 192 kbps en máxima y 128 en ahorro cuando el
+        # formato viene elegido; las llamadas antiguas sin formato
+        # siguen usando la calidad clásica (320/192/128).
+        if audio_format:
+            bitrate = MP3_BITRATES[mode]
+        else:
+            bitrate = QUALITIES[normalize_quality(quality)]
         opts["writethumbnail"] = True
         opts["postprocessors"] = [
             {
@@ -572,6 +663,12 @@ def build_ydl_opts(
         resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
         if resolved_ffmpeg:
             opts["ffmpeg_location"] = resolved_ffmpeg
+    else:
+        # Android sin ffmpeg: audio original con el selector de la
+        # calidad elegida (máxima o ligera), sin postprocesado.
+        opts["format"] = ANDROID_FORMATS[
+            normalize_android_quality(android_quality)
+        ]
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
     return opts
@@ -618,6 +715,8 @@ def download(
     on_progress: Optional[ProgressCallback] = None,
     ffmpeg_location: Optional[str] = None,
     android_quality: str | None = None,
+    audio_format: str | None = None,
+    quality_mode: str | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -644,27 +743,36 @@ def download(
     if clean_note and on_progress is not None:
         on_progress("processing", None, clean_note)
 
+    fmt = normalize_audio_format(audio_format)
     resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
     if resolved_ffmpeg is None and not is_android():
         # Respaldo v1.2.0: en escritorio, si el paquete no traía ffmpeg,
         # se descarga una vez y se reutiliza (ver ensure_ffmpeg).
         resolved_ffmpeg = ensure_ffmpeg(on_progress)
-    convert_to_mp3 = resolved_ffmpeg is not None
+    # En Android se ignora el formato de escritorio: sin ffmpeg no hay
+    # MP3 que valga, se guarda el audio original como hasta ahora.
+    convert_to_mp3 = (
+        resolved_ffmpeg is not None and not is_android() and fmt == "mp3"
+    )
     format_note = ""
-    if not convert_to_mp3:
-        if is_android():
-            if normalize_android_quality(android_quality) == ANDROID_QUALITY_LIGHT:
-                format_note = (
-                    "En el móvil se guarda el audio original de "
-                    "YouTube en su versión ligera, para que ocupe "
-                    "menos espacio."
-                )
-            else:
-                format_note = ANDROID_FALLBACK_NOTE
-            if on_progress is not None:
-                on_progress("processing", None, format_note)
+    if is_android():
+        if normalize_android_quality(android_quality) == ANDROID_QUALITY_LIGHT:
+            format_note = (
+                "En el móvil se guarda el audio original de "
+                "YouTube en su versión ligera, para que ocupe "
+                "menos espacio."
+            )
         else:
-            raise DownloadError(ffmpeg_missing_message())
+            format_note = ANDROID_FALLBACK_NOTE
+        if on_progress is not None:
+            on_progress("processing", None, format_note)
+    elif fmt == "mp3" and resolved_ffmpeg is None:
+        raise DownloadError(ffmpeg_missing_message())
+    elif fmt in ("m4a", "webm"):
+        format_note = (
+            f"Guardado en {fmt.upper()} original de YouTube, "
+            "sin recodificar."
+        )
 
     try:
         import yt_dlp  # importación diferida a propósito
@@ -708,6 +816,8 @@ def download(
         ffmpeg_location=resolved_ffmpeg,
         convert_to_mp3=convert_to_mp3,
         android_quality=android_quality,
+        audio_format=None if is_android() else fmt,
+        quality_mode=quality_mode,
     )
 
     try:
@@ -731,7 +841,14 @@ def download(
 
     # Respaldo: si el hook no anotó archivos, busca audios en la carpeta.
     if not collected_files and out_dir.is_dir():
-        patterns = ["*.mp3"] if convert_to_mp3 else ["*.m4a", "*.webm", "*.opus", "*.mp3"]
+        if convert_to_mp3:
+            patterns = ["*.mp3"]
+        elif not is_android() and fmt == "m4a":
+            patterns = ["*.m4a"]
+        elif not is_android() and fmt == "webm":
+            patterns = ["*.webm", "*.opus"]
+        else:
+            patterns = ["*.m4a", "*.webm", "*.opus", "*.mp3"]
         for pattern in patterns:
             collected_files.extend(str(p) for p in sorted(out_dir.glob(pattern)))
 
