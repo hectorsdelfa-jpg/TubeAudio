@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.6] - 2026-12-28
+
+### Fixed
+- Android: la app ya pide el permiso de «Acceso a todos los archivos» al arrancar (en la v1.6.5 solo estaba declarado en el manifiesto, y ese permiso nunca se concede solo: hay que llevar al usuario a su pantalla de Ajustes). Se usa la extensión oficial flet-permission-handler 0.1.0 (PermissionType.MANAGE_EXTERNAL_STORAGE sobre el plugin permission_handler 11.x): si la carpeta pública Música no es escribible, al abrir la app se comprueba el permiso y se abre directamente la pantalla del interruptor. Al volver de Ajustes —y también al reanudar la app o al pulsar Descargar— la carpeta se re-comprueba sola y la app se pasa a la pública sin reiniciar. Verificado además sobre el APK compilado de la v1.6.5: su AndroidManifest.xml sí llevaba MANAGE_EXTERNAL_STORAGE, READ_MEDIA_AUDIO y WRITE_EXTERNAL_STORAGE, y la firma era la fija de la v1.6.4.
+
+### Added
+- Dependencia nueva: flet-permission-handler==0.1.0 (extensión oficial de Flet; requiere flet>=0.25.2). Solo se usa en Android; en Windows y macOS no se toca nada.
+
 ## [1.6.5] - 2026-12-28
 
 ### Added
