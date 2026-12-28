@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.3] - 2026-12-28
+
+### Added
+- Enlaces de YouTube Music: se aceptan canciones, álbumes y listas de music.youtube.com; la limpieza conserva solo el vídeo y la lista y elimina parámetros basura (si=, feature=, etc.). Los dominios que no son de YouTube ya no se reescriben.
+- En PC, selector de formato y calidad en la pestaña «Música»: formato MP3 (192 kbps en máxima calidad, 128 en ahorro de espacio), M4A o WebM/Opus con el audio original de YouTube sin recodificar (con metadatos, y miniatura en M4A), y modo «Máxima calidad» / «Ahorro de espacio». La elección se guarda en settings.json (claves audio_format y quality_mode) y se recupera al reabrir la app. Sustituye a las antiguas tarjetas de 320/192/128.
+- En Android, interfaz táctil propia: sin pestañas ni selectores de MP3, selector de calidad del audio original (máxima o ligera), controles más grandes y botón «DESCARGAR MÚSICA». El formato de escritorio se ignora en Android: se sigue guardando el audio original sin ffmpeg.
+
 ## [1.6.2] - 2026-12-27
 
 ### Fixed
