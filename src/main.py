@@ -69,20 +69,22 @@ def _build_ui(page: ft.Page) -> None:
     # Importación diferida a propósito: si downloader (o algo suyo) falla
     # al importar, el error se captura y se muestra en pantalla.
     from downloader import (
-        QUALITIES,
         ANDROID_QUALITIES,
         ANDROID_QUALITY_LIGHT,
         ANDROID_QUALITY_MAX,
         DEFAULT_ANDROID_QUALITY,
-        DEFAULT_QUALITY,
         DownloadError,
         download,
         get_output_dir,
         is_android,
+        load_audio_format,
         load_auto_update,
+        load_quality_mode,
         open_output_folder,
+        save_audio_format,
         save_auto_update,
         save_output_dir,
+        save_quality_mode,
     )
     from updater import (
         VERSION,
@@ -100,7 +102,8 @@ def _build_ui(page: ft.Page) -> None:
     # Estado de la pantalla: calidad (por defecto la máxima) y carpeta
     # (la guardada por el usuario la última vez, o la de Música).
     state = {
-        "quality": DEFAULT_QUALITY,
+        "audio_format": load_audio_format(),
+        "quality_mode": load_quality_mode(),
         "android_quality": DEFAULT_ANDROID_QUALITY,
         "folder": get_output_dir(),
     }
@@ -115,7 +118,7 @@ def _build_ui(page: ft.Page) -> None:
     # Controles principales
     # ------------------------------------------------------------------
     url_field = ft.TextField(
-        hint_text="Toca aquí y pega el enlace de YouTube",
+        hint_text="Toca aquí y pega el enlace de YouTube o YouTube Music",
         prefix_icon=ft.Icons.LINK,
         text_size=17,
         expand=True,
@@ -164,8 +167,9 @@ def _build_ui(page: ft.Page) -> None:
             )
         else:
             status_text.value = (
-                "No hay ningún enlace copiado. Ve a YouTube, dale a "
-                "Compartir → Copiar enlace, vuelve aquí y pulsa PEGAR."
+                "No hay ningún enlace copiado. Ve a YouTube o a "
+                "YouTube Music, dale a Compartir → Copiar enlace, "
+                "vuelve aquí y pulsa PEGAR."
             )
         page.update()
 
@@ -183,51 +187,40 @@ def _build_ui(page: ft.Page) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Calidad: tres tarjetas tocables, la máxima ya elegida
+    # Formato y calidad en escritorio: dos desplegables que se
+    # guardan en settings.json al cambiarlos.
     # ------------------------------------------------------------------
-    quality_info = {
-        "320": ("MÁXIMA · 320", "La mejor calidad"),
-        "192": ("BUENA · 192", "Se oye bien y ocupa menos"),
-        "128": ("NORMAL · 128", "Ocupa muy poco"),
-    }
-    quality_cards: dict[str, ft.Container] = {}
-
-    def refresh_quality_cards() -> None:
-        for q, card in quality_cards.items():
-            selected = q == state["quality"]
-            card.bgcolor = SELECTED_BG if selected else CARD_BG
-            card.border = ft.border.all(3 if selected else 1,
-                                        GREEN if selected else CARD_BORDER)
-
-    def make_quality_card(q: str) -> ft.Container:
-        title, sub = quality_info[q]
-        card = ft.Container(
-            content=ft.Column(
-                [
-                    ft.Text(title, size=16, weight=ft.FontWeight.BOLD),
-                    ft.Text(sub, size=12),
-                ],
-                spacing=2,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=10,
-            border_radius=12,
-            expand=True,
-            on_click=lambda _e, qq=q: pick_quality(qq),
-        )
-        quality_cards[q] = card
-        return card
-
-    def pick_quality(q: str) -> None:
-        state["quality"] = q
-        refresh_quality_cards()
+    def on_format_change(_event) -> None:
+        state["audio_format"] = format_dropdown.value or "mp3"
+        save_audio_format(state["audio_format"])
         page.update()
 
-    quality_row = ft.Row(
-        [make_quality_card(q) for q in QUALITIES],
-        spacing=8,
+    def on_quality_mode_change(_event) -> None:
+        state["quality_mode"] = quality_mode_dropdown.value or "max"
+        save_quality_mode(state["quality_mode"])
+        page.update()
+
+    format_dropdown = ft.Dropdown(
+        label="Formato",
+        value=state["audio_format"],
+        expand=True,
+        options=[
+            ft.dropdown.Option("mp3", "MP3 (compatible con coches y todo)"),
+            ft.dropdown.Option("m4a", "M4A (audio original)"),
+            ft.dropdown.Option("webm", "WebM/Opus (máxima eficiencia)"),
+        ],
+        on_change=on_format_change,
     )
-    refresh_quality_cards()
+    quality_mode_dropdown = ft.Dropdown(
+        label="Calidad",
+        value=state["quality_mode"],
+        expand=True,
+        options=[
+            ft.dropdown.Option("max", "Máxima calidad"),
+            ft.dropdown.Option("save", "Ahorro de espacio"),
+        ],
+        on_change=on_quality_mode_change,
+    )
 
     # ------------------------------------------------------------------
     # Calidad en Android: audio original de YouTube (máxima o ligera).
@@ -373,11 +366,16 @@ def _build_ui(page: ft.Page) -> None:
                 result = download(
                     url=url,
                     output_dir=output_dir,
-                    quality=state["quality"],
                     download_playlist=bool(playlist_switch.value),
                     on_progress=on_progress,
                     android_quality=(
                         state["android_quality"] if android_ui else None
+                    ),
+                    audio_format=(
+                        None if android_ui else state["audio_format"]
+                    ),
+                    quality_mode=(
+                        None if android_ui else state["quality_mode"]
                     ),
                 )
                 if getattr(result, "converted_to_mp3", True):
@@ -845,9 +843,9 @@ def _build_ui(page: ft.Page) -> None:
         ]
     else:
         quality_step_controls = [
-            quality_row,
-            hint("Ya viene puesta la máxima. No hace falta "
-                 "tocar nada si quieres lo mejor."),
+            ft.Row([format_dropdown, quality_mode_dropdown], spacing=10),
+            hint("MP3 sirve para todo. M4A y WebM guardan el audio "
+                 "original de YouTube sin recodificar."),
         ]
 
     music_controls = [
@@ -856,8 +854,9 @@ def _build_ui(page: ft.Page) -> None:
                 [
                     ft.Row([url_field]),
                     ft.Row([paste_button]),
-                    hint("En YouTube: botón Compartir → Copiar enlace. "
-                         "Después vuelve aquí y pulsa PEGAR EL ENLACE."),
+                    hint("En YouTube o YouTube Music: botón Compartir "
+                         "→ Copiar enlace. Después vuelve aquí y pulsa "
+                         "PEGAR EL ENLACE."),
                     ft.Row([
                         playlist_switch,
                         ft.Text("Descargar la lista entera (solo si el "
