@@ -375,6 +375,9 @@ def _build_ui(page: ft.Page) -> None:
             if url_override is not None
             else (url_field.value or "")
         ).strip()
+        if android_ui:
+            # Por si el permiso de acceso llegó con la app abierta.
+            refresh_android_folder()
         output_dir = Path(state["folder"])
 
         # Destino USB en modo coche, si está activado en su pestaña.
@@ -1339,6 +1342,74 @@ def _build_ui(page: ft.Page) -> None:
             "reproductor), activa «Acceso a todos los archivos» "
             "para TubeAudio en Ajustes → Aplicaciones → TubeAudio "
             "→ Permisos y reabre la app.")
+
+    # Permiso de acceso a todos los archivos (solo Android): el
+    # manifiesto lo declara, pero Android solo lo concede desde
+    # Ajustes. Al arrancar, si la música quedó en la carpeta
+    # interna, se comprueba el permiso con el PermissionHandler de
+    # Flet y se pide: eso abre directamente la pantalla del
+    # interruptor. Al volver (y al reanudar la app, y al pulsar
+    # Descargar) la carpeta se re-comprueba sola, sin reiniciar.
+    permission_handler = None
+    if android_ui:
+        try:
+            from flet_permission_handler import (
+                PermissionHandler,
+                PermissionStatus,
+                PermissionType,
+            )
+
+            permission_handler = PermissionHandler()
+            page.overlay.append(permission_handler)
+            page.update()
+        except Exception:
+            permission_handler = None
+
+    def refresh_android_folder() -> None:
+        if not android_ui:
+            return
+        new_folder = get_output_dir()
+        if Path(new_folder) != Path(state["folder"]):
+            state["folder"] = new_folder
+            folder_path_text.value = str(new_folder)
+            log(f"📁 Carpeta de descargas: {new_folder}")
+            page.update()
+
+    def android_permission_flow() -> None:
+        if permission_handler is None:
+            return
+        if not is_android_internal_folder(state["folder"]):
+            return
+        try:
+            status = permission_handler.check_permission(
+                PermissionType.MANAGE_EXTERNAL_STORAGE
+            )
+            if status == PermissionStatus.GRANTED:
+                refresh_android_folder()
+                return
+            log("🔐 Activa «Acceso a todos los archivos» en la "
+                "pantalla que se abre, para guardar la música en "
+                "la carpeta pública Música.")
+            permission_handler.request_permission(
+                PermissionType.MANAGE_EXTERNAL_STORAGE
+            )
+        except Exception:
+            return
+        refresh_android_folder()
+
+    if android_ui:
+        def _on_lifecycle_change(event) -> None:
+            value = getattr(
+                getattr(event, "state", None), "value", ""
+            )
+            if str(value).lower() == "resumed":
+                refresh_android_folder()
+
+        page.on_app_lifecycle_state_change = _on_lifecycle_change
+        threading.Thread(
+            target=android_permission_flow, daemon=True
+        ).start()
+
     if usb_supported():
         refresh_usb_list()
 
