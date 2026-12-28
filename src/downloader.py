@@ -64,7 +64,11 @@ def normalize_android_quality(quality: str | None) -> str:
 # Formato y modo de calidad en escritorio (v1.6.3): MP3 convertido con
 # ffmpeg (192 kbps en máxima, 128 en ahorro), o el audio nativo M4A /
 # WebM de YouTube sin recodificar, con su selector según el modo.
-AUDIO_FORMATS = ("mp3", "m4a", "webm")
+AUDIO_FORMATS = ("mp3", "m4a", "opus", "flac", "wav")
+# Formatos que se obtienen convirtiendo con ffmpeg (Bloque 2, v2.0).
+EXTRACT_FORMATS = ("mp3", "opus", "flac", "wav")
+MP3_BITRATE_CHOICES = ("128", "192", "256", "320")
+DEFAULT_MP3_BITRATE = "320"
 QUALITY_MODES = ("max", "save")
 DEFAULT_AUDIO_FORMAT = "mp3"
 DEFAULT_QUALITY_MODE = "max"
@@ -84,8 +88,10 @@ NATIVE_SELECTORS = {
 
 
 def normalize_audio_format(value) -> str:
-    """'mp3', 'm4a' o 'webm'; cualquier otra cosa cae en 'mp3'."""
+    """Formato de escritorio; el antiguo 'webm' pasa a 'opus'."""
     fmt = str(value or "").strip().lower()
+    if fmt == "webm":
+        return "opus"
     return fmt if fmt in AUDIO_FORMATS else DEFAULT_AUDIO_FORMAT
 
 
@@ -888,6 +894,40 @@ def save_finish_action(value: str) -> None:
     _save_settings(data)
 
 
+def load_mp3_bitrate() -> str:
+    """Bitrate del MP3 en escritorio: 128, 192, 256 o 320 kbps."""
+    value = _load_settings().get("mp3_bitrate")
+    return value if value in MP3_BITRATE_CHOICES else DEFAULT_MP3_BITRATE
+
+
+def save_mp3_bitrate(value) -> None:
+    data = _load_settings()
+    data["mp3_bitrate"] = (
+        value if value in MP3_BITRATE_CHOICES else DEFAULT_MP3_BITRATE
+    )
+    _save_settings(data)
+
+
+def load_trim_silence() -> bool:
+    return _load_bool_setting("trim_silence", False)
+
+
+def save_trim_silence(enabled: bool) -> None:
+    _save_bool_setting("trim_silence", enabled)
+
+
+def load_fade_seconds() -> int:
+    """Fundido suave al principio y al final: 0, 1 o 2 segundos."""
+    value = _load_settings().get("fade_seconds")
+    return value if value in (0, 1, 2) else 0
+
+
+def save_fade_seconds(seconds: int) -> None:
+    data = _load_settings()
+    data["fade_seconds"] = seconds if seconds in (0, 1, 2) else 0
+    _save_settings(data)
+
+
 def load_wifi_only() -> bool:
     return _load_bool_setting("wifi_only", False)
 
@@ -912,12 +952,25 @@ def load_saved_queue() -> list[dict]:
     result = []
     for item in data:
         if isinstance(item, dict) and isinstance(item.get("url"), str):
+            saved_range = item.get("range")
+            if (
+                isinstance(saved_range, list)
+                and len(saved_range) == 2
+                and all(
+                    isinstance(v, (int, float)) for v in saved_range
+                )
+            ):
+                saved_range = (float(saved_range[0]),
+                               float(saved_range[1]))
+            else:
+                saved_range = None
             result.append({
                 "url": item["url"],
                 "playlist": bool(item.get("playlist")),
                 "usb": item.get("usb") if isinstance(
                     item.get("usb"), str
                 ) else None,
+                "range": saved_range,
             })
     return result
 
@@ -1102,6 +1155,21 @@ def _read_id3_tags(path: Path) -> dict:
                 tags["artist"] = _decode_id3_text(frame)
             elif frame_id == "TALB":
                 tags["album"] = _decode_id3_text(frame)
+            elif frame_id == "TIT2":
+                tags["title"] = _decode_id3_text(frame)
+            elif frame_id in ("TYER", "TDRC"):
+                tags.setdefault(
+                    "year", _decode_id3_text(frame)[:4]
+                )
+            elif frame_id == "TCON":
+                tags["genre"] = _decode_id3_text(frame)
+            elif frame_id == "TBPM":
+                try:
+                    tags["bpm"] = int(
+                        float(_decode_id3_text(frame))
+                    )
+                except ValueError:
+                    pass
             pos += 10 + frame_size
     if not tags.get("artist") and len(data) > 128 and data[-128:-125] == b"TAG":
         tail = data[-128:]
@@ -1150,18 +1218,26 @@ def _read_m4a_tags(path: Path) -> dict:
     ilst = _find_atom(data, meta[0] + 4, meta[1], b"ilst")
     if not ilst:
         return {}
-    names = {b"\xa9ART": "artist", b"aART": "artist", b"\xa9alb": "album"}
+    names = {
+        b"\xa9ART": "artist", b"aART": "artist", b"\xa9alb": "album",
+        b"\xa9nam": "title", b"\xa9day": "year", b"\xa9gen": "genre",
+    }
     tags: dict = {}
     for kind, s, e in _m4a_atoms(data, ilst[0], ilst[1]):
+        data_atom = _find_atom(data, s, e, b"data")
+        if not data_atom or data_atom[1] - data_atom[0] <= 8:
+            continue
+        payload = data[data_atom[0] + 8:data_atom[1]]
+        if kind == b"tmpo":
+            # El tempo de iTunes va como entero, no como texto.
+            if payload:
+                tags["bpm"] = int.from_bytes(payload, "big")
+            continue
         if kind not in names:
             continue
-        data_atom = _find_atom(data, s, e, b"data")
-        if data_atom and data_atom[1] - data_atom[0] > 8:
-            text = data[data_atom[0] + 8:data_atom[1]].decode(
-                "utf-8", "replace"
-            ).strip()
-            if text:
-                tags[names[kind]] = text
+        text = payload.decode("utf-8", "replace").strip()
+        if text:
+            tags[names[kind]] = text[:4] if kind == b"\xa9day" else text
     return tags
 
 
@@ -1298,6 +1374,8 @@ def build_ydl_opts(
     restrict_filenames: bool = False,
     cookies_file: str | None = None,
     rate_limit_kbps: int = 0,
+    mp3_bitrate: str | None = None,
+    download_range: tuple | None = None,
 ) -> dict:
     """
     Construye el diccionario de opciones de yt-dlp.
@@ -1362,10 +1440,10 @@ def build_ydl_opts(
         if remove_non_music
         else None
     )
-    if fmt in ("m4a", "webm"):
-        # Audio nativo sin recodificar: selector según formato y modo.
-        # Con ffmpeg se añaden metadatos (y miniatura solo en M4A: en
-        # WebM no se incrusta de forma fiable).
+    if fmt == "m4a":
+        # M4A nativo sin recodificar: selector según el modo, con
+        # metadatos y miniatura si hay ffmpeg. (El antiguo WebM ahora
+        # es Opus convertido: ver la rama de extracción.)
         opts["format"] = NATIVE_SELECTORS[(fmt, mode)]
         resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
         if resolved_ffmpeg:
@@ -1376,56 +1454,73 @@ def build_ydl_opts(
             native_pps.append(
                 {"key": "FFmpegMetadata", "add_metadata": True}
             )
-            if fmt == "m4a":
-                opts["writethumbnail"] = True
-                native_pps.append(
-                    {
-                        "key": "EmbedThumbnail",
-                        "already_have_thumbnail": False,
-                    }
-                )
+            opts["writethumbnail"] = True
+            native_pps.append(
+                {
+                    "key": "EmbedThumbnail",
+                    "already_have_thumbnail": False,
+                }
+            )
             opts["postprocessors"] = native_pps
-    elif convert_to_mp3:
-        # MP3 con ffmpeg: 192 kbps en máxima y 128 en ahorro cuando el
-        # formato viene elegido; las llamadas antiguas sin formato
-        # siguen usando la calidad clásica (320/192/128).
-        if audio_format:
-            bitrate = MP3_BITRATES[mode]
+    elif fmt in EXTRACT_FORMATS and convert_to_mp3:
+        # Conversión con ffmpeg al formato elegido (Bloque 2): MP3
+        # con su bitrate (el elegido; si no, el del modo), Opus a
+        # 192/96 según el modo, FLAC y WAV sin pérdida. La miniatura
+        # solo se incrusta en MP3, donde es fiable.
+        if fmt == "mp3":
+            if mp3_bitrate:
+                bitrate = str(mp3_bitrate)
+            elif audio_format:
+                bitrate = MP3_BITRATES[mode]
+            else:
+                bitrate = QUALITIES[normalize_quality(quality)]
+        elif fmt == "opus":
+            bitrate = "192" if mode == "max" else "96"
         else:
-            bitrate = QUALITIES[normalize_quality(quality)]
-        opts["writethumbnail"] = True
-        mp3_pps = [pp for pp in (sponsor_pp,) if pp is not None]
-        mp3_pps.append(
+            bitrate = "0"
+        opts["writethumbnail"] = fmt == "mp3"
+        extract_pps = [pp for pp in (sponsor_pp,) if pp is not None]
+        extract_pps.append(
             {
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
+                "preferredcodec": fmt,
                 "preferredquality": bitrate,
             }
         )
         if chapters_pp is not None:
-            mp3_pps.append(chapters_pp)
-        mp3_pps.extend(
-            [
-                {
-                    "key": "FFmpegMetadata",
-                    "add_metadata": True,
-                },
+            extract_pps.append(chapters_pp)
+        extract_pps.append(
+            {"key": "FFmpegMetadata", "add_metadata": True}
+        )
+        if fmt == "mp3":
+            extract_pps.append(
                 {
                     "key": "EmbedThumbnail",
                     "already_have_thumbnail": False,
-                },
-            ]
-        )
-        opts["postprocessors"] = mp3_pps
+                }
+            )
+        opts["postprocessors"] = extract_pps
         resolved_ffmpeg = find_ffmpeg(ffmpeg_location)
         if resolved_ffmpeg:
             opts["ffmpeg_location"] = resolved_ffmpeg
+    elif fmt in EXTRACT_FORMATS:
+        # Sin ffmpeg no se puede convertir: audio original tal cual
+        # (download() avisa o corta antes según la plataforma).
+        opts["format"] = "bestaudio/best"
     else:
         # Android sin ffmpeg: audio original con el selector de la
         # calidad elegida (máxima o ligera), sin postprocesado.
         opts["format"] = ANDROID_FORMATS[
             normalize_android_quality(android_quality)
         ]
+    if download_range:
+        # Recorte manual (Bloque 2): bajar solo un fragmento.
+        range_start, range_end = download_range
+        opts["download_ranges"] = (
+            lambda info, ydl, s=range_start, e=range_end: [
+                {"start_time": s, "end_time": e}
+            ]
+        )
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
     return opts
@@ -1499,44 +1594,221 @@ def _ffmpeg_binary(ffmpeg_location) -> str | None:
     return str(path) if path.is_file() else None
 
 
-def _apply_loudnorm(file_path: str, ffmpeg_location, bitrate: str) -> bool:
+def _run_ffmpeg(cmd: list) -> bool:
+    """Ejecuta ffmpeg sin ventana en Windows; True si salió bien."""
+    import subprocess
+
+    kwargs: dict = {"capture_output": True, "timeout": 1800}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+    try:
+        return subprocess.run(cmd, **kwargs).returncode == 0
+    except Exception:
+        return False
+
+
+def _audio_codec_args(codec: str, bitrate) -> list:
+    """Argumentos de códec de ffmpeg para cada formato de salida."""
+    if codec == "mp3":
+        return ["-c:a", "libmp3lame", "-b:a", f"{bitrate or '192'}k"]
+    if codec == "opus":
+        return ["-c:a", "libopus", "-b:a", f"{bitrate or '192'}k"]
+    if codec == "flac":
+        return ["-c:a", "flac"]
+    if codec == "wav":
+        return ["-c:a", "pcm_s16le"]
+    if codec == "m4a":
+        return ["-c:a", "aac", "-b:a", f"{bitrate or '192'}k"]
+    return ["-c:a", "copy"]
+
+
+def _probe_duration(file_path, ffmpeg_location) -> Optional[float]:
+    """Duración en segundos según ffmpeg -i (sin ffprobe aparte)."""
+    binary = _ffmpeg_binary(ffmpeg_location)
+    if binary is None:
+        return None
+    import re as _re
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [binary, "-i", str(file_path)],
+            capture_output=True, timeout=60,
+        )
+        match = _re.search(
+            r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)",
+            result.stderr.decode("utf-8", "replace"),
+        )
+        if match:
+            hours, minutes, seconds = match.groups()
+            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except Exception:
+        pass
+    return None
+
+
+SILENCE_FILTER = (
+    "silenceremove=start_periods=1:start_duration=0.1:"
+    "start_threshold=-50dB"
+)
+
+
+def _apply_audio_polish(
+    file_path: str,
+    ffmpeg_location,
+    codec: str,
+    bitrate,
+    *,
+    loudnorm: bool = False,
+    trim_silence: bool = False,
+    fade_seconds: int = 0,
+) -> bool:
     """
-    Segunda pasada de ffmpeg con loudnorm sobre un MP3. Se hace así,
-    y no con postprocessor_args de yt-dlp, porque la clave genérica
-    "ffmpeg" de yt-dlp también inyectaría el filtro en los pasos de
-    metadatos y miniatura y los rompería (comprobado en su código).
-    Si algo falla, el archivo original queda intacto.
+    Pasada de acabado con ffmpeg (Bloque 2): recorte de silencios
+    de los extremos, loudnorm y fundidos de entrada/salida, todo en
+    una sola pasada. Se hace fuera de yt-dlp a propósito (ver la
+    nota de _apply_loudnorm). Si algo falla, el original queda
+    intacto y se devuelve False.
     """
+    filters: list[str] = []
+    if trim_silence:
+        # Principio directo; el final, invirtiendo dos veces.
+        filters += [SILENCE_FILTER, "areverse",
+                    SILENCE_FILTER, "areverse"]
+    if loudnorm:
+        filters.append(LOUDNORM_FILTER)
+    fade = int(fade_seconds or 0)
+    if fade > 0:
+        filters.append(f"afade=t=in:st=0:d={fade}")
+        duration = _probe_duration(file_path, ffmpeg_location)
+        if duration and duration > 2 * fade:
+            filters.append(
+                f"afade=t=out:st={duration - fade:.2f}:d={fade}"
+            )
+    if not filters:
+        return False
     binary = _ffmpeg_binary(ffmpeg_location)
     if binary is None:
         return False
-    import subprocess
-
     source = Path(file_path)
-    tmp = source.with_name(source.stem + ".loudnorm" + source.suffix)
+    tmp = source.with_name(source.stem + ".polish" + source.suffix)
     cmd = [
         binary, "-y", "-i", str(source),
-        "-af", LOUDNORM_FILTER,
-        "-c:a", "libmp3lame", "-b:a", f"{bitrate}k",
+        "-af", ",".join(filters),
+        *_audio_codec_args(codec, bitrate),
         str(tmp),
     ]
-    try:
-        kwargs: dict = {"capture_output": True, "timeout": 1800}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(
-                subprocess, "CREATE_NO_WINDOW", 0
-            )
-        result = subprocess.run(cmd, **kwargs)
-        if result.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+    ok = _run_ffmpeg(cmd)
+    if ok and tmp.is_file() and tmp.stat().st_size > 0:
+        try:
             tmp.replace(source)
             return True
-    except Exception:
-        pass
+        except OSError:
+            pass
     try:
         tmp.unlink(missing_ok=True)
     except Exception:
         pass
     return False
+
+
+def _apply_loudnorm(file_path: str, ffmpeg_location, bitrate: str) -> bool:
+    """Compatibilidad: la pasada de loudnorm de siempre, vía polish."""
+    return _apply_audio_polish(
+        file_path, ffmpeg_location, "mp3", bitrate, loudnorm=True
+    )
+
+
+def _verify_audio_file(file_path, ffmpeg_location) -> bool:
+    """
+    Verificación de integridad (Bloque 2): el archivo existe, pesa
+    más de 0 y, si hay ffmpeg, sus primeros segundos se decodifican
+    sin errores.
+    """
+    target = Path(file_path)
+    try:
+        if not target.is_file() or target.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    binary = _ffmpeg_binary(ffmpeg_location)
+    if binary is not None:
+        import subprocess
+
+        try:
+            result = subprocess.run(
+                [binary, "-v", "error", "-t", "3", "-i", str(target),
+                 "-f", "null", "-"],
+                capture_output=True, timeout=120,
+            )
+            if result.returncode != 0:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def parse_timecode(text) -> Optional[float]:
+    """'mm:ss', 'hh:mm:ss' o segundos sueltos → segundos (o None)."""
+    value = str(text or "").strip()
+    if not value:
+        return None
+    try:
+        if ":" not in value:
+            return float(value)
+        parts = [float(p) for p in value.split(":")]
+    except ValueError:
+        return None
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+
+def convert_audio_file(source, target_format: str,
+                       bitrate: str = "192",
+                       ffmpeg_location=None) -> Path:
+    """
+    Conversor por lotes (Bloque 2): convierte un audio ya en disco
+    a otro formato con ffmpeg, sin volver a descargarlo. No
+    sobrescribe: si el destino existe, usa «_convertido».
+    """
+    fmt = normalize_audio_format(target_format)
+    src = Path(source)
+    binary = _ffmpeg_binary(find_ffmpeg(ffmpeg_location))
+    if binary is None:
+        raise DownloadError(ffmpeg_missing_message())
+    if not src.is_file():
+        raise DownloadError(f"No se encuentra el archivo: {src}")
+    dest = src.with_suffix("." + fmt)
+    if src.suffix.lower() == "." + fmt:
+        raise DownloadError("Ese archivo ya está en ese formato.")
+    if dest.exists():
+        dest = src.with_name(src.stem + "_convertido." + fmt)
+        counter = 2
+        while dest.exists():
+            dest = src.with_name(
+                f"{src.stem}_convertido{counter}." + fmt
+            )
+            counter += 1
+    cmd = [
+        binary, "-y", "-i", str(src),
+        *_audio_codec_args(fmt, bitrate),
+        str(dest),
+    ]
+    if not _run_ffmpeg(cmd) or not dest.is_file() \
+            or dest.stat().st_size <= 0:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise DownloadError(
+            f"No se pudo convertir «{src.name}» a {fmt.upper()}."
+        )
+    return dest
 
 
 # ---------------------------------------------------------------------------
@@ -1559,6 +1831,10 @@ def download(
     usb_drive: str | None = None,
     rate_limit_kbps: int | None = None,
     cancel_event=None,
+    mp3_bitrate: str | None = None,
+    trim_silence: bool | None = None,
+    fade_seconds: int | None = None,
+    download_range: tuple | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -1592,10 +1868,18 @@ def download(
         # se descarga una vez y se reutiliza (ver ensure_ffmpeg).
         resolved_ffmpeg = ensure_ffmpeg(on_progress)
     # En Android se ignora el formato de escritorio: sin ffmpeg no hay
-    # MP3 que valga, se guarda el audio original como hasta ahora.
-    convert_to_mp3 = (
-        resolved_ffmpeg is not None and not is_android() and fmt == "mp3"
+    # conversión que valga, se guarda el audio original como siempre.
+    # En escritorio, MP3/Opus/FLAC/WAV se convierten con ffmpeg.
+    extract_codec = (
+        fmt
+        if (
+            resolved_ffmpeg is not None
+            and not is_android()
+            and fmt in EXTRACT_FORMATS
+        )
+        else None
     )
+    convert_to_mp3 = extract_codec is not None
     format_note = ""
     if is_android():
         if normalize_android_quality(android_quality) == ANDROID_QUALITY_LIGHT:
@@ -1608,13 +1892,16 @@ def download(
             format_note = ANDROID_FALLBACK_NOTE
         if on_progress is not None:
             on_progress("processing", None, format_note)
-    elif fmt == "mp3" and resolved_ffmpeg is None:
+    elif fmt in EXTRACT_FORMATS and resolved_ffmpeg is None:
         raise DownloadError(ffmpeg_missing_message())
-    elif fmt in ("m4a", "webm"):
+    elif fmt == "m4a":
         format_note = (
-            f"Guardado en {fmt.upper()} original de YouTube, "
-            "sin recodificar."
+            "Guardado en M4A original de YouTube, sin recodificar."
         )
+    elif extract_codec in ("flac", "wav"):
+        format_note = f"Convertido a {fmt.upper()} sin pérdida."
+    elif extract_codec == "opus":
+        format_note = "Convertido a Opus."
 
     # Ajustes con memoria: si la llamada no los trae, se leen de
     # settings.json (la UI los guarda al tocar los interruptores).
@@ -1628,6 +1915,25 @@ def download(
         if remove_non_music is None
         else bool(remove_non_music)
     )
+    bitrate_mp3 = (
+        load_mp3_bitrate() if mp3_bitrate is None else str(mp3_bitrate)
+    )
+    trim = (
+        load_trim_silence()
+        if trim_silence is None
+        else bool(trim_silence)
+    )
+    fade = (
+        load_fade_seconds()
+        if fade_seconds is None
+        else int(fade_seconds)
+    )
+    if download_range:
+        range_start, range_end = download_range
+        if range_end <= range_start:
+            raise DownloadError(
+                "El fin del recorte debe ser mayor que el inicio."
+            )
     skip_dl = (
         load_skip_downloaded()
         if skip_downloaded is None
@@ -1674,6 +1980,7 @@ def download(
             raise DownloadError(ffmpeg_missing_message())
         fmt = "mp3"
         convert_to_mp3 = True
+        extract_codec = "mp3"
         restrict_names = True
         if download_playlist:
             outtmpl_override = (
@@ -1720,8 +2027,8 @@ def download(
             filename = info.get("filename")
             if filename:
                 final_path = (
-                    str(Path(filename).with_suffix(".mp3"))
-                    if convert_to_mp3
+                    str(Path(filename).with_suffix("." + extract_codec))
+                    if extract_codec
                     else str(filename)
                 )
                 if final_path not in collected_files:
@@ -1743,6 +2050,8 @@ def download(
         restrict_filenames=restrict_names,
         cookies_file=cookies_file,
         rate_limit_kbps=rate_limit,
+        mp3_bitrate="192" if usb_letter is not None else bitrate_mp3,
+        download_range=download_range,
     )
 
     def _run_once(run_opts: dict, target_url: str):
@@ -1882,12 +2191,10 @@ def download(
     # carpeta. En modo por canción NO se usa: recogería archivos
     # antiguos y los daría por descargados ahora.
     if not collected_files and not per_entry and out_dir.is_dir():
-        if convert_to_mp3:
-            patterns = ["*.mp3"]
+        if extract_codec:
+            patterns = [f"*.{extract_codec}"]
         elif not is_android() and fmt == "m4a":
             patterns = ["*.m4a"]
-        elif not is_android() and fmt == "webm":
-            patterns = ["*.webm", "*.opus"]
         else:
             patterns = ["*.m4a", "*.webm", "*.opus", "*.mp3"]
         for pattern in patterns:
@@ -1897,20 +2204,64 @@ def download(
     # YouTube, sin emojis ni caracteres conflictivos).
     collected_files = _rename_cleaned(collected_files)
 
-    # Igualar volumen (solo escritorio y solo MP3, que es donde hay
-    # ffmpeg y recodificación): segunda pasada con loudnorm. Si la
-    # pasada falla, se queda el archivo tal cual.
-    if normalize and convert_to_mp3 and collected_files:
-        if on_progress is not None:
-            on_progress("processing", None, "Igualando el volumen…")
-        loudnorm_bitrate = (
-            MP3_BITRATES[normalize_quality_mode(quality_mode)]
-            if audio_format
-            else QUALITIES[normalize_quality(quality)]
-        )
+    # Verificación de integridad (Bloque 2): ningún archivo vacío
+    # o dañado se entrega como si estuviera bien.
+    if collected_files:
+        verified_files: list[str] = []
         for file_path in collected_files:
-            if file_path.lower().endswith(".mp3"):
-                _apply_loudnorm(file_path, resolved_ffmpeg, loudnorm_bitrate)
+            if _verify_audio_file(file_path, resolved_ffmpeg):
+                verified_files.append(file_path)
+            else:
+                failures.append({
+                    "title": Path(file_path).name,
+                    "url": "",
+                    "error": "El archivo final quedó vacío o "
+                             "dañado y se ha descartado.",
+                })
+                if on_progress is not None:
+                    on_progress(
+                        "processing", None,
+                        f"⚠️ «{Path(file_path).name}» quedó "
+                        "dañado y se descarta.",
+                    )
+        collected_files = verified_files
+        if not collected_files and not per_entry:
+            raise DownloadError(
+                "La descarga terminó pero el archivo quedó vacío "
+                "o dañado. Prueba de nuevo."
+            )
+
+    # Acabado de audio (Bloque 2): recorte de silencios, loudnorm
+    # (solo MP3) y fundidos, en una sola pasada de ffmpeg por
+    # archivo convertido. Si la pasada falla, el archivo se queda
+    # tal cual.
+    if extract_codec and collected_files:
+        want_loudnorm = bool(normalize and extract_codec == "mp3")
+        if want_loudnorm or trim or fade:
+            if on_progress is not None:
+                on_progress(
+                    "processing", None, "Aplicando el acabado "
+                    "de audio…"
+                )
+            if extract_codec == "mp3":
+                polish_bitrate = bitrate_mp3
+            elif extract_codec == "opus":
+                polish_bitrate = (
+                    "192"
+                    if normalize_quality_mode(quality_mode) == "max"
+                    else "96"
+                )
+            else:
+                polish_bitrate = None
+            for file_path in collected_files:
+                if file_path.lower().endswith("." + extract_codec):
+                    _apply_audio_polish(
+                        file_path, resolved_ffmpeg, extract_codec,
+                        polish_bitrate,
+                        loudnorm=want_loudnorm,
+                        trim_silence=trim,
+                        fade_seconds=fade,
+                    )
 
     # Organización en subcarpetas (ajuste con memoria): se mueven las
     # descargas nuevas a su sitio según los metadatos. En modo USB no
