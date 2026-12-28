@@ -79,17 +79,21 @@ def _build_ui(page: ft.Page) -> None:
         format_duration,
         get_output_dir,
         is_android,
+        is_android_internal_folder,
         load_audio_format,
         load_auto_update,
         load_normalize_audio,
+        load_organize_mode,
         load_quality_mode,
         load_recent_playlists,
         load_remove_non_music,
         load_skip_downloaded,
         open_output_folder,
+        reorganize_folder,
         save_audio_format,
         save_auto_update,
         save_normalize_audio,
+        save_organize_mode,
         save_output_dir,
         save_quality_mode,
         save_recent_playlist,
@@ -830,6 +834,50 @@ def _build_ui(page: ft.Page) -> None:
         on_change=on_skip_downloaded_change,
     )
 
+    def on_organize_change(_event) -> None:
+        save_organize_mode(organize_dropdown.value or "none")
+
+    organize_dropdown = ft.Dropdown(
+        label="Organizar archivos en carpetas",
+        value=load_organize_mode(),
+        options=[
+            ft.dropdown.Option("none", "Sin subcarpetas (todo junto)"),
+            ft.dropdown.Option("playlist", "Por playlist"),
+            ft.dropdown.Option("artist", "Por artista"),
+            ft.dropdown.Option("artist_album", "Por artista / álbum"),
+        ],
+        on_change=on_organize_change,
+    )
+
+    reorganize_button = ft.ElevatedButton(
+        "Reorganizar carpeta ahora", icon=ft.Icons.FOLDER
+    )
+
+    def run_reorganize(_event) -> None:
+        mode = organize_dropdown.value or "none"
+        if mode == "none":
+            log("Elige primero cómo organizar: por artista o por "
+                "artista / álbum.")
+            return
+        if mode == "playlist":
+            log("Los archivos que ya tienes no guardan de qué "
+                "playlist vinieron: organizar por playlist se "
+                "aplica a las descargas nuevas.")
+            return
+        reorganize_button.disabled = True
+        page.update()
+
+        def worker() -> None:
+            moved, skipped = reorganize_folder(state["folder"], mode)
+            log(f"Reorganización terminada: {moved} archivo(s) "
+                f"movidos y {skipped} sin cambios.")
+            reorganize_button.disabled = False
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    reorganize_button.on_click = run_reorganize
+
     recents_column = ft.Column([], spacing=6)
 
     def _sync_recent(url: str) -> None:
@@ -1172,6 +1220,10 @@ def _build_ui(page: ft.Page) -> None:
             hint("Al descargar una playlist, las canciones que ya "
                  "están en tu carpeta se saltan: ideal para poner "
                  "una lista al día sin bajarlo todo otra vez."),
+            organize_dropdown,
+            hint("Las descargas nuevas se guardarán ya ordenadas "
+                 "en subcarpetas, según los datos de cada canción."),
+            ft.Row([reorganize_button]),
             ft.Text("Playlists recientes", size=14,
                     weight=ft.FontWeight.BOLD),
             recents_column,
@@ -1280,6 +1332,13 @@ def _build_ui(page: ft.Page) -> None:
 
     # Comprobación silenciosa de actualizaciones al arrancar.
     run_update_check(manual=False)
+    if is_android_internal_folder(state["folder"]):
+        log("📁 Sin el permiso de acceso completo, la música se "
+            "guarda en la carpeta interna de la app. Si la quieres "
+            "en la carpeta pública Música (visible en tu "
+            "reproductor), activa «Acceso a todos los archivos» "
+            "para TubeAudio en Ajustes → Aplicaciones → TubeAudio "
+            "→ Permisos y reabre la app.")
     if usb_supported():
         refresh_usb_list()
 
