@@ -86,10 +86,13 @@ def _build_ui(page: ft.Page) -> None:
         load_audio_format,
         load_auto_update,
         load_cookies_path,
+        load_fade_seconds,
         load_finish_action,
+        load_mp3_bitrate,
         load_parallel_downloads,
         load_rate_limit_kbps,
         load_saved_queue,
+        load_trim_silence,
         load_wifi_only,
         load_normalize_audio,
         load_organize_mode,
@@ -102,10 +105,15 @@ def _build_ui(page: ft.Page) -> None:
         save_audio_format,
         save_auto_update,
         save_cookies_path,
+        convert_audio_file,
+        parse_timecode,
+        save_fade_seconds,
         save_finish_action,
+        save_mp3_bitrate,
         save_parallel_downloads,
         save_queue,
         save_rate_limit_kbps,
+        save_trim_silence,
         save_wifi_only,
         save_normalize_audio,
         save_organize_mode,
@@ -154,6 +162,15 @@ def _build_ui(page: ft.Page) -> None:
         prefix_icon=ft.Icons.LINK,
         text_size=17,
         expand=True,
+    )
+
+    # Recorte manual de pista (Bloque 2, solo PC/Mac): descargar
+    # solo un fragmento, de mm:ss a mm:ss. Vacío = canción entera.
+    trim_start_field = ft.TextField(
+        label="Recorte: desde (mm:ss)", hint_text="01:30", width=170
+    )
+    trim_end_field = ft.TextField(
+        label="hasta (mm:ss)", hint_text="03:00", width=170
     )
 
     folder_path_text = ft.Text(
@@ -223,12 +240,22 @@ def _build_ui(page: ft.Page) -> None:
     def on_format_change(_event) -> None:
         state["audio_format"] = format_dropdown.value or "mp3"
         save_audio_format(state["audio_format"])
+        refresh_format_rows()
         page.update()
 
     def on_quality_mode_change(_event) -> None:
         state["quality_mode"] = quality_mode_dropdown.value or "max"
         save_quality_mode(state["quality_mode"])
         page.update()
+
+    def on_bitrate_change(_event) -> None:
+        save_mp3_bitrate(bitrate_dropdown.value or "320")
+        page.update()
+
+    def refresh_format_rows() -> None:
+        fmt = state["audio_format"]
+        bitrate_dropdown.visible = fmt == "mp3"
+        quality_mode_dropdown.visible = fmt in ("m4a", "opus")
 
     format_dropdown = ft.Dropdown(
         label="Formato",
@@ -237,9 +264,23 @@ def _build_ui(page: ft.Page) -> None:
         options=[
             ft.dropdown.Option("mp3", "MP3 (compatible con coches y todo)"),
             ft.dropdown.Option("m4a", "M4A (audio original)"),
-            ft.dropdown.Option("webm", "WebM/Opus (máxima eficiencia)"),
+            ft.dropdown.Option("opus", "Opus (máxima eficiencia)"),
+            ft.dropdown.Option("flac", "FLAC (sin pérdida)"),
+            ft.dropdown.Option("wav", "WAV (sin pérdida)"),
         ],
         on_change=on_format_change,
+    )
+    bitrate_dropdown = ft.Dropdown(
+        label="Bitrate MP3",
+        value=load_mp3_bitrate(),
+        expand=True,
+        options=[
+            ft.dropdown.Option("128", "128 kbps"),
+            ft.dropdown.Option("192", "192 kbps"),
+            ft.dropdown.Option("256", "256 kbps"),
+            ft.dropdown.Option("320", "320 kbps"),
+        ],
+        on_change=on_bitrate_change,
     )
     quality_mode_dropdown = ft.Dropdown(
         label="Calidad",
@@ -251,6 +292,7 @@ def _build_ui(page: ft.Page) -> None:
         ],
         on_change=on_quality_mode_change,
     )
+    refresh_format_rows()
 
     # ------------------------------------------------------------------
     # Calidad en Android: audio original de YouTube (máxima o ligera).
@@ -415,6 +457,9 @@ def _build_ui(page: ft.Page) -> None:
                 "url": it["url"],
                 "playlist": it["playlist"],
                 "usb": it["usb"],
+                "range": (
+                    list(it["range"]) if it.get("range") else None
+                ),
             }
             for it in queue_items
             if it["status"] == "pending"
@@ -494,6 +539,7 @@ def _build_ui(page: ft.Page) -> None:
                 ),
                 usb_drive=item["usb"],
                 cancel_event=item["cancel_event"],
+                download_range=item.get("range"),
             )
         except DownloadError as exc:
             if item["cancel_event"].is_set():
@@ -592,7 +638,8 @@ def _build_ui(page: ft.Page) -> None:
         refresh_queue_ui()
 
     def enqueue_download(url: str, download_playlist: bool,
-                         usb_drive=None, title=None) -> None:
+                         usb_drive=None, title=None,
+                         download_range=None) -> None:
         item = {
             "id": _queue_seq["next"],
             "url": url,
@@ -602,6 +649,7 @@ def _build_ui(page: ft.Page) -> None:
             "status": "pending",
             "error": "",
             "cancel_event": threading.Event(),
+            "range": download_range,
         }
         _queue_seq["next"] += 1
         with queue_lock:
@@ -652,6 +700,30 @@ def _build_ui(page: ft.Page) -> None:
                 "(MP3 192, nombres limpios)."
             )
 
+        # Recorte manual (solo PC/Mac): si los campos están
+        # rellenos, se valida y viaja con el elemento de la cola.
+        download_range = None
+        if not android_ui:
+            start_text = (trim_start_field.value or "").strip()
+            end_text = (trim_end_field.value or "").strip()
+            if start_text or end_text:
+                start_s = (
+                    parse_timecode(start_text) if start_text else 0.0
+                )
+                end_s = parse_timecode(end_text) if end_text else None
+                if start_s is None or end_s is None \
+                        or end_s <= start_s:
+                    status_text.value = (
+                        "⚠️ Recorte no válido: escribe inicio y "
+                        "fin como mm:ss, con el fin mayor que "
+                        "el inicio."
+                    )
+                    page.update()
+                    return
+                download_range = (start_s, end_s)
+                log(f"✂️ Recorte activo: de {start_text or '0:00'} "
+                    f"a {end_text}.")
+
         lines = [
             line.strip() for line in raw.splitlines() if line.strip()
         ]
@@ -664,10 +736,12 @@ def _build_ui(page: ft.Page) -> None:
                     line,
                     classify_youtube_url(line) == "playlist",
                     usb_drive=usb_letter,
+                    download_range=download_range,
                 )
         else:
             enqueue_download(
-                lines[0], download_playlist, usb_drive=usb_letter
+                lines[0], download_playlist, usb_drive=usb_letter,
+                download_range=download_range,
             )
 
     def run_retry_failed(_event=None) -> None:
@@ -1056,6 +1130,68 @@ def _build_ui(page: ft.Page) -> None:
         on_change=on_skip_downloaded_change,
     )
 
+    # Perfiles rápidos de audio (Bloque 2): un toque y quedan
+    # aplicados formato, bitrate y volumen.
+    def apply_profile(name: str) -> None:
+        if android_ui:
+            if name == "ligero":
+                pick_android_quality(ANDROID_QUALITY_LIGHT)
+                log("📱 Perfil «Móvil ligero»: audio original "
+                    "en versión ligera.")
+            else:
+                pick_android_quality(ANDROID_QUALITY_MAX)
+                log("💎 Perfil de máxima calidad para el móvil: "
+                    "el mejor audio original de YouTube.")
+            page.update()
+            return
+        if name == "coche":
+            state["audio_format"] = "mp3"
+            save_audio_format("mp3")
+            save_mp3_bitrate("192")
+            bitrate_dropdown.value = "192"
+            save_normalize_audio(True)
+            normalize_switch.value = True
+            log("🚗 Perfil «Coche/USB»: MP3 a 192 kbps con el "
+                "volumen igualado.")
+        elif name == "ligero":
+            state["audio_format"] = "mp3"
+            save_audio_format("mp3")
+            save_mp3_bitrate("128")
+            bitrate_dropdown.value = "128"
+            save_normalize_audio(False)
+            normalize_switch.value = False
+            log("📱 Perfil «Móvil ligero»: MP3 a 128 kbps, "
+                "archivos pequeños.")
+        else:
+            state["audio_format"] = "mp3"
+            save_audio_format("mp3")
+            save_mp3_bitrate("320")
+            bitrate_dropdown.value = "320"
+            save_normalize_audio(False)
+            normalize_switch.value = False
+            log("💎 Perfil «Máxima calidad»: MP3 a 320 kbps.")
+        format_dropdown.value = state["audio_format"]
+        refresh_format_rows()
+        page.update()
+
+    profiles_row = ft.Row(
+        [
+            ft.TextButton(
+                "🚗 Coche/USB",
+                on_click=lambda _e: apply_profile("coche"),
+            ),
+            ft.TextButton(
+                "📱 Móvil ligero",
+                on_click=lambda _e: apply_profile("ligero"),
+            ),
+            ft.TextButton(
+                "💎 Máxima calidad",
+                on_click=lambda _e: apply_profile("maxima"),
+            ),
+        ],
+        wrap=True,
+    )
+
     def on_organize_change(_event) -> None:
         save_organize_mode(organize_dropdown.value or "none")
 
@@ -1138,6 +1274,78 @@ def _build_ui(page: ft.Page) -> None:
     )
     clear_cookies_button = ft.TextButton(
         "Quitar", icon=ft.Icons.CLEAR, on_click=_clear_cookies
+    )
+
+    # Acabado de audio y conversor (Bloque 2, solo PC/Mac: van
+    # con ffmpeg). En Android estos controles ni se crean en la
+    # tarjeta de opciones.
+    trim_silence_switch = ft.Switch(
+        label="Quitar silencios del principio y del final",
+        value=load_trim_silence(),
+        on_change=lambda e: save_trim_silence(bool(e.control.value)),
+    )
+    fade_dropdown = ft.Dropdown(
+        label="Fundido suave (fade in/out)",
+        value=str(load_fade_seconds()),
+        options=[
+            ft.dropdown.Option("0", "Sin fundido"),
+            ft.dropdown.Option("1", "1 segundo"),
+            ft.dropdown.Option("2", "2 segundos"),
+        ],
+        on_change=lambda _e: save_fade_seconds(
+            int(fade_dropdown.value or 0)
+        ),
+    )
+    convert_format_dropdown = ft.Dropdown(
+        label="Convertir a",
+        value="mp3",
+        width=200,
+        options=[
+            ft.dropdown.Option("mp3", "MP3"),
+            ft.dropdown.Option("m4a", "M4A"),
+            ft.dropdown.Option("opus", "Opus"),
+            ft.dropdown.Option("flac", "FLAC"),
+            ft.dropdown.Option("wav", "WAV"),
+        ],
+    )
+    convert_picker = ft.FilePicker()
+    page.overlay.append(convert_picker)
+
+    def _on_convert_picked(event) -> None:
+        files = [
+            f.path
+            for f in (getattr(event, "files", None) or [])
+            if getattr(f, "path", None)
+        ]
+        if not files:
+            return
+        target = convert_format_dropdown.value or "mp3"
+        convert_button.disabled = True
+        page.update()
+
+        def worker() -> None:
+            for file_path in files:
+                try:
+                    dest = convert_audio_file(file_path, target)
+                    log(f"🔁 Convertido: {Path(file_path).name} "
+                        f"→ {dest.name}")
+                except Exception as exc:
+                    log(f"⚠️ No se pudo convertir "
+                        f"«{Path(file_path).name}»: {exc}")
+            convert_button.disabled = False
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    convert_picker.on_result = _on_convert_picked
+    convert_button = ft.ElevatedButton(
+        "Convertir audios…", icon=ft.Icons.SWAP_HORIZ,
+        on_click=lambda _e: convert_picker.pick_files(
+            allowed_extensions=[
+                "mp3", "m4a", "webm", "opus", "flac", "wav", "ogg",
+            ],
+            allow_multiple=True,
+        ),
     )
 
     # Botón directo al permiso de archivos (solo Android, visible
@@ -1451,12 +1659,20 @@ def _build_ui(page: ft.Page) -> None:
             hint("En el móvil se descarga el audio original de "
                  "YouTube, sin convertir a MP3: es la máxima calidad "
                  "real, sin pérdida por reconversión."),
+            ft.Text("Perfiles rápidos", size=14,
+                    weight=ft.FontWeight.BOLD),
+            profiles_row,
         ]
     else:
         quality_step_controls = [
-            ft.Row([format_dropdown, quality_mode_dropdown], spacing=10),
-            hint("MP3 sirve para todo. M4A y WebM guardan el audio "
-                 "original de YouTube sin recodificar."),
+            ft.Row([format_dropdown, bitrate_dropdown], spacing=10),
+            ft.Row([quality_mode_dropdown], spacing=10),
+            hint("MP3 sirve para todo. M4A guarda el audio "
+                 "original sin recodificar; Opus, FLAC y WAV se "
+                 "convierten con ffmpeg."),
+            ft.Text("Perfiles rápidos", size=14,
+                    weight=ft.FontWeight.BOLD),
+            profiles_row,
         ]
 
     search_card = ft.Container(
@@ -1844,6 +2060,29 @@ def _build_ui(page: ft.Page) -> None:
                     weight=ft.FontWeight.BOLD)
         )
         options_controls.append(finish_dropdown)
+        options_controls.append(
+            ft.Text("Acabado de audio", size=14,
+                    weight=ft.FontWeight.BOLD)
+        )
+        options_controls.append(ft.Row([trim_silence_switch]))
+        options_controls.append(fade_dropdown)
+        options_controls.append(
+            hint("El acabado (silencios, fundidos e igualar "
+                 "volumen) se aplica a las descargas convertidas "
+                 "con ffmpeg.")
+        )
+        options_controls.append(
+            ft.Text("Conversor de audios", size=14,
+                    weight=ft.FontWeight.BOLD)
+        )
+        options_controls.append(
+            ft.Row([convert_format_dropdown, convert_button])
+        )
+        options_controls.append(
+            hint("Convierte audios que ya tienes en el disco a "
+                 "otro formato, sin volver a descargarlos. El "
+                 "original no se toca.")
+        )
 
     music_controls = [
             search_card,
@@ -1857,6 +2096,17 @@ def _build_ui(page: ft.Page) -> None:
                          "PEGAR EL ENLACE. Si el enlace lleva una "
                          "playlist, la app te preguntará qué quieres "
                          "descargar."),
+                    *(
+                        [
+                            ft.Row([trim_start_field, trim_end_field]),
+                            hint("Recorte opcional: rellena inicio "
+                                 "y fin (mm:ss) para bajar solo ese "
+                                 "trozo de la canción. Déjalo vacío "
+                                 "para la canción entera."),
+                        ]
+                        if not android_ui
+                        else []
+                    ),
                 ],
             ),
             step_card(
@@ -2046,6 +2296,7 @@ def _build_ui(page: ft.Page) -> None:
                 "status": "pending",
                 "error": "",
                 "cancel_event": threading.Event(),
+                "range": saved.get("range"),
             })
             _queue_seq["next"] += 1
         refresh_queue_ui()
