@@ -74,17 +74,28 @@ def _build_ui(page: ft.Page) -> None:
         ANDROID_QUALITY_MAX,
         DEFAULT_ANDROID_QUALITY,
         DownloadError,
+        classify_youtube_url,
         download,
+        format_duration,
         get_output_dir,
         is_android,
         load_audio_format,
         load_auto_update,
+        load_normalize_audio,
         load_quality_mode,
+        load_recent_playlists,
+        load_remove_non_music,
+        load_skip_downloaded,
         open_output_folder,
         save_audio_format,
         save_auto_update,
+        save_normalize_audio,
         save_output_dir,
         save_quality_mode,
+        save_recent_playlist,
+        save_remove_non_music,
+        save_skip_downloaded,
+        search_videos,
     )
     from updater import (
         VERSION,
@@ -123,8 +134,6 @@ def _build_ui(page: ft.Page) -> None:
         text_size=17,
         expand=True,
     )
-
-    playlist_switch = ft.Switch(value=False)
 
     folder_path_text = ft.Text(
         str(state["folder"]), size=13, selectable=True,
@@ -351,9 +360,42 @@ def _build_ui(page: ft.Page) -> None:
         ),
     )
 
-    def run_download(_event) -> None:
-        url = (url_field.value or "").strip()
+    # El interruptor de «Descargar al USB» vive en la pestaña de USB
+    # (solo Windows); se declara aquí a None y allí se sustituye.
+    usb_sync_switch = None
+
+    def start_download(download_playlist: bool, url_override=None) -> None:
+        url = (
+            url_override
+            if url_override is not None
+            else (url_field.value or "")
+        ).strip()
         output_dir = Path(state["folder"])
+
+        # Destino USB en modo coche, si está activado en su pestaña.
+        usb_letter = None
+        if (
+            usb_sync_switch is not None
+            and usb_sync_switch.value
+            and usb_dropdown.value
+        ):
+            usb_letter = usb_dropdown.value
+            connected = (
+                {d["letter"] for d in list_removable_drives()}
+                if list_removable_drives
+                else set()
+            )
+            if usb_letter not in connected:
+                status_text.value = (
+                    "⚠️ Ese USB ya no está conectado. Elige otro en "
+                    "la pestaña «Formatear USB»."
+                )
+                page.update()
+                return
+            log(
+                f"Destino: USB ({usb_letter}:) en modo coche "
+                "(MP3 192, nombres limpios)."
+            )
 
         download_button.disabled = True
         progress_bar.visible = True
@@ -366,7 +408,7 @@ def _build_ui(page: ft.Page) -> None:
                 result = download(
                     url=url,
                     output_dir=output_dir,
-                    download_playlist=bool(playlist_switch.value),
+                    download_playlist=download_playlist,
                     on_progress=on_progress,
                     android_quality=(
                         state["android_quality"] if android_ui else None
@@ -377,6 +419,7 @@ def _build_ui(page: ft.Page) -> None:
                     quality_mode=(
                         None if android_ui else state["quality_mode"]
                     ),
+                    usb_drive=usb_letter,
                 )
                 if getattr(result, "converted_to_mp3", True):
                     status_text.value = "✅ ¡Hecho! Canción guardada."
@@ -392,6 +435,13 @@ def _build_ui(page: ft.Page) -> None:
                     log(f"• {Path(file_path).name}")
                 if not result.files:
                     log("No se anotó ningún archivo; revisa la carpeta de salida.")
+                if download_playlist and getattr(
+                    result, "playlist_count", None
+                ):
+                    save_recent_playlist(
+                        getattr(result, "title", ""), url
+                    )
+                    refresh_recents()
             except DownloadError as exc:
                 status_text.value = "⚠️ No se pudo descargar."
                 log(f"Error: {exc}")
@@ -406,7 +456,132 @@ def _build_ui(page: ft.Page) -> None:
         # La descarga va en otro hilo para no congelar la interfaz.
         threading.Thread(target=worker, daemon=True).start()
 
+    def _playlist_choice(download_playlist: bool):
+        def handler(_event) -> None:
+            page.close(playlist_dialog)
+            start_download(download_playlist)
+
+        return handler
+
+    playlist_dialog = ft.AlertDialog(
+        title=ft.Text("Este enlace pertenece a una playlist"),
+        content=ft.Text("¿Qué quieres descargar?"),
+        actions=[
+            ft.TextButton(
+                "Solo esta canción", on_click=_playlist_choice(False)
+            ),
+            ft.ElevatedButton(
+                "Playlist entera", on_click=_playlist_choice(True)
+            ),
+        ],
+    )
+
+    def run_download(_event=None) -> None:
+        url = (url_field.value or "").strip()
+        if not url:
+            status_text.value = (
+                "Primero pega un enlace o busca una canción arriba."
+            )
+            page.update()
+            return
+        kind = classify_youtube_url(url)
+        if kind == "playlist":
+            start_download(True)
+        elif kind == "song_with_list":
+            page.open(playlist_dialog)
+        else:
+            start_download(False)
+
     download_button.on_click = run_download
+
+    # ------------------------------------------------------------------
+    # Búsqueda integrada: resultados con miniatura y botón Descargar
+    # ------------------------------------------------------------------
+    search_field = ft.TextField(
+        hint_text="Escribe una canción o un artista…",
+        prefix_icon=ft.Icons.SEARCH,
+        expand=True,
+        on_submit=lambda _e: run_search(),
+    )
+    search_button = ft.ElevatedButton(
+        "Buscar", icon=ft.Icons.SEARCH, height=50,
+        on_click=lambda _e: run_search(),
+    )
+    search_status = ft.Text("", size=13)
+    search_results_column = ft.Column([], spacing=8)
+
+    def _download_search_result(url: str) -> None:
+        url_field.value = url
+        page.update()
+        start_download(False)
+
+    def _search_result_row(item: dict) -> ft.Row:
+        if item.get("thumbnail"):
+            thumb = ft.Image(
+                src=item["thumbnail"], width=72, height=54,
+                fit=ft.ImageFit.COVER, border_radius=8,
+            )
+        else:
+            thumb = ft.Container(
+                content=ft.Icon(ft.Icons.MUSIC_NOTE, size=28),
+                width=72, height=54, bgcolor=CARD_BG, border_radius=8,
+                alignment=ft.alignment.center,
+            )
+        meta = item.get("channel") or ""
+        duration = format_duration(item.get("duration"))
+        if duration:
+            meta = f"{meta} · {duration}" if meta else duration
+        return ft.Row(
+            [
+                thumb,
+                ft.Column(
+                    [
+                        ft.Text(item["title"], size=14,
+                                weight=ft.FontWeight.BOLD),
+                        ft.Text(meta, size=12),
+                    ],
+                    spacing=2, expand=True,
+                ),
+                ft.ElevatedButton(
+                    "Descargar", icon=ft.Icons.DOWNLOAD,
+                    on_click=lambda _e, u=item["url"]:
+                        _download_search_result(u),
+                ),
+            ]
+        )
+
+    def run_search() -> None:
+        query = (search_field.value or "").strip()
+        if not query:
+            search_status.value = "Escribe algo para buscar."
+            page.update()
+            return
+        search_button.disabled = True
+        search_status.value = "Buscando…"
+        search_results_column.controls = []
+        page.update()
+
+        def worker() -> None:
+            try:
+                results = search_videos(query)
+                search_results_column.controls = [
+                    _search_result_row(item) for item in results
+                ]
+                search_status.value = (
+                    f"{len(results)} resultados: toca «Descargar» "
+                    "en la que quieras."
+                    if results
+                    else "Sin resultados. Prueba con otro nombre."
+                )
+            except DownloadError as exc:
+                search_status.value = f"⚠️ {exc}"
+            except Exception as exc:  # red de seguridad de la UI
+                search_status.value = f"⚠️ Error inesperado: {exc}"
+            finally:
+                search_button.disabled = False
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Auto-actualización desde GitHub Releases (v1.6.0)
@@ -591,6 +766,72 @@ def _build_ui(page: ft.Page) -> None:
 
     auto_update_switch.on_change = run_auto_update_toggle
 
+    # ------------------------------------------------------------------
+    # Opciones con memoria (tarjeta «Opciones»): los interruptores se
+    # guardan en settings.json al tocarlos y download() los lee de
+    # ahí, así que no hay que pasarlos a mano en cada descarga.
+    # ------------------------------------------------------------------
+    def on_normalize_change(_event) -> None:
+        save_normalize_audio(bool(normalize_switch.value))
+
+    normalize_switch = ft.Switch(
+        label="Igualar volumen",
+        value=load_normalize_audio(),
+        on_change=on_normalize_change,
+    )
+
+    def on_remove_non_music_change(_event) -> None:
+        save_remove_non_music(bool(sponsorblock_switch.value))
+
+    sponsorblock_switch = ft.Switch(
+        label="Recortar partes sin música (intros/outros)",
+        value=load_remove_non_music(),
+        on_change=on_remove_non_music_change,
+    )
+
+    def on_skip_downloaded_change(_event) -> None:
+        save_skip_downloaded(bool(skip_switch.value))
+
+    skip_switch = ft.Switch(
+        label="Saltar canciones ya descargadas",
+        value=load_skip_downloaded(),
+        on_change=on_skip_downloaded_change,
+    )
+
+    recents_column = ft.Column([], spacing=6)
+
+    def _sync_recent(url: str) -> None:
+        url_field.value = url
+        page.update()
+        start_download(True)
+
+    def refresh_recents() -> None:
+        rows = []
+        for item in load_recent_playlists():
+            rows.append(
+                ft.Row(
+                    [
+                        ft.Text(item["name"], size=13, expand=True),
+                        ft.TextButton(
+                            "Sincronizar",
+                            icon=ft.Icons.SYNC,
+                            on_click=lambda _e, u=item["url"]:
+                                _sync_recent(u),
+                        ),
+                    ]
+                )
+            )
+        if not rows:
+            rows.append(
+                ft.Text(
+                    "Todavía no has descargado ninguna playlist.",
+                    size=12, italic=True,
+                )
+            )
+        recents_column.controls = rows
+
+    refresh_recents()
+
     update_button = ft.IconButton(
         icon=ft.Icons.SYSTEM_UPDATE,
         tooltip="Buscar actualizaciones",
@@ -650,6 +891,11 @@ def _build_ui(page: ft.Page) -> None:
         disabled=True,
         style=ft.ButtonStyle(bgcolor=ft.Colors.RED_400,
                              color=ft.Colors.WHITE),
+    )
+
+    usb_sync_switch = ft.Switch(
+        label="Descargar directamente al USB (modo coche)",
+        value=False,
     )
 
     usb_confirm_text = ft.Text("")
@@ -814,6 +1060,15 @@ def _build_ui(page: ft.Page) -> None:
                 ft.Row([usb_format_button]),
                 usb_progress,
                 usb_status,
+                ft.Divider(),
+                ft.Text("Sincronizar música al USB", size=16,
+                        weight=ft.FontWeight.BOLD),
+                ft.Row([usb_sync_switch]),
+                hint("Con esto activo, lo que descargues en la "
+                     "pestaña «Música» va al USB elegido arriba, en "
+                     "MP3 192 y con nombres limpios para el coche. "
+                     "Las playlists crean su propia carpeta con las "
+                     "pistas numeradas (01, 02, 03…)."),
             ],
             spacing=12,
             scroll=ft.ScrollMode.AUTO,
@@ -848,7 +1103,51 @@ def _build_ui(page: ft.Page) -> None:
                  "original de YouTube sin recodificar."),
         ]
 
+    search_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Icon(ft.Icons.SEARCH, color=GREEN),
+                        ft.Text(
+                            "Busca una canción sin salir de la app",
+                            size=17, weight=ft.FontWeight.BOLD,
+                        ),
+                    ]
+                ),
+                ft.Row([search_field, search_button]),
+                search_status,
+                search_results_column,
+            ],
+            spacing=10,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, CARD_BORDER),
+        border_radius=14,
+        padding=14,
+    )
+
+    options_controls = []
+    if not android_ui:
+        options_controls.append(ft.Row([normalize_switch]))
+    options_controls.extend(
+        [
+            ft.Row([sponsorblock_switch]),
+            hint("Quita intros y outros que no son música usando "
+                 "SponsorBlock. En el móvil se aplica solo cuando "
+                 "es posible; si no, la descarga sigue igual."),
+            ft.Row([skip_switch]),
+            hint("Al descargar una playlist, las canciones que ya "
+                 "están en tu carpeta se saltan: ideal para poner "
+                 "una lista al día sin bajarlo todo otra vez."),
+            ft.Text("Playlists recientes", size=14,
+                    weight=ft.FontWeight.BOLD),
+            recents_column,
+        ]
+    )
+
     music_controls = [
+            search_card,
             step_card(
                 1, ft.Icons.LINK, "Pega el enlace de YouTube",
                 [
@@ -856,13 +1155,9 @@ def _build_ui(page: ft.Page) -> None:
                     ft.Row([paste_button]),
                     hint("En YouTube o YouTube Music: botón Compartir "
                          "→ Copiar enlace. Después vuelve aquí y pulsa "
-                         "PEGAR EL ENLACE."),
-                    ft.Row([
-                        playlist_switch,
-                        ft.Text("Descargar la lista entera (solo si el "
-                                "enlace es de una lista y la quieres "
-                                "toda)", size=12, expand=True),
-                    ]),
+                         "PEGAR EL ENLACE. Si el enlace lleva una "
+                         "playlist, la app te preguntará qué quieres "
+                         "descargar."),
                 ],
             ),
             step_card(
@@ -890,6 +1185,10 @@ def _build_ui(page: ft.Page) -> None:
                          "la app se actualiza y se reinicia sola, sin "
                          "que tengas que hacer nada."),
                 ],
+            ),
+            step_card(
+                5, ft.Icons.TUNE, "Opciones",
+                options_controls,
             ),
             ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
             log_list,
