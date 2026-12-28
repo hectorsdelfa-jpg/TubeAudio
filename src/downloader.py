@@ -2756,6 +2756,35 @@ def is_youtube_url(url) -> bool:
     )
 
 
+# Sitios de audio/vídeo que yt-dlp sabe descargar y que el detector
+# del portapapeles acepta (v2.0.1: antes saltaba con cualquier URL,
+# por ejemplo una de GitHub, y molestaba sin motivo).
+SUPPORTED_MEDIA_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "vimeo.com",
+    "dailymotion.com",
+    "twitch.tv",
+    "mixcloud.com",
+)
+
+
+def is_supported_media_url(url) -> bool:
+    """True si el enlace es de un sitio de audio/vídeo soportado."""
+    try:
+        host = (_urlparse(str(url or "")).netloc or "").lower()
+        host = host.split(":")[0]
+    except Exception:
+        return False
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in SUPPORTED_MEDIA_DOMAINS
+    )
+
+
 def classify_media_url(url) -> str:
     """
     Como classify_youtube_url pero para cualquier plataforma:

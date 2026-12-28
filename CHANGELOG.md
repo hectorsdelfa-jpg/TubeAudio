@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.1] - 2026-12-28
+
+### Fixed
+- Android: franja roja «Unknown control: audio» al abrir la app. El control Audio del núcleo de Flet está obsoleto y su parte nativa vive en el paquete oficial flet-audio, que no estaba en las dependencias: el APK se compilaba sin él. Se añade `flet-audio==0.1.0` a pyproject.toml y el reproductor usa `flet_audio.Audio`; si el control no estuviera disponible, el reproductor se desactiva en silencio en vez de romper la interfaz.
+- Detector de portapapeles: el banner «Enlace copiado detectado» solo salta con enlaces de sitios de audio/vídeo soportados (YouTube, SoundCloud, Bandcamp, Vimeo, Dailymotion, Twitch, Mixcloud…); antes saltaba con cualquier URL, por ejemplo una de GitHub.
+
 ## [2.0.0] - 2026-12-28
 
 La gran actualización: cola de descargas completa, procesado de audio con ffmpeg, biblioteca con metadatos, reproductor integrado, multi-plataforma y temas. En Android no hay ffmpeg: se sigue guardando el audio original de YouTube, y las funciones de conversión avisan limpiamente en vez de fallar.

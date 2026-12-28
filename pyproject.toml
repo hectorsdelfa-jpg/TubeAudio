@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tubeaudio"
-version = "2.0.0"
+version = "2.0.1"
 description = "TubeAudio — Descarga audio de YouTube en MP3 (solo contenido con derechos / Creative Commons). Segovia Softworks."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = [
     "flet==0.28.3",
     "yt-dlp>=2026.12.12",
     "flet-permission-handler==0.1.0",
+    "flet-audio==0.1.0",
 ]
 
 # Configuración de `flet build` (APK Android / iOS y paquetes de escritorio).

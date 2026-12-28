@@ -69,6 +69,48 @@ def _show_startup_error(page: ft.Page, exc: BaseException) -> None:
         pass
 
 
+class _NullAudioPlayer:
+    """Sustituto inofensivo del reproductor cuando el control de
+    audio no está disponible: acepta las mismas llamadas sin hacer
+    nada, para que la interfaz nunca se rompa por su culpa."""
+
+    src = ""
+    volume = 1.0
+    on_state_changed = None
+    on_position_changed = None
+    on_duration_changed = None
+
+    def play(self) -> None:
+        pass
+
+    def pause(self) -> None:
+        pass
+
+    def resume(self) -> None:
+        pass
+
+    def seek(self, _position_milliseconds: int) -> None:
+        pass
+
+
+def _create_audio_player():
+    """Crea el control de audio del paquete oficial flet-audio.
+
+    El Audio del núcleo de Flet está obsoleto y su parte nativa vive
+    en flet-audio: sin esa dependencia, el APK se compila sin el
+    control y Android pinta la franja roja «Unknown control: audio»
+    (pasó en la v2.0.0). Si el paquete fallara, se devuelve el
+    sustituto inofensivo: el reproductor queda desactivado pero la
+    app arranca y funciona igual.
+    """
+    try:
+        import flet_audio
+
+        return flet_audio.Audio(src="", autoplay=False, volume=1.0)
+    except Exception:
+        return _NullAudioPlayer()
+
+
 def _build_ui(page: ft.Page) -> None:
     # Importación diferida a propósito: si downloader (o algo suyo) falla
     # al importar, el error se captura y se muestra en pantalla.
@@ -92,6 +134,7 @@ def _build_ui(page: ft.Page) -> None:
         import_backup,
         is_android,
         is_android_internal_folder,
+        is_supported_media_url,
         library_stats,
         load_accent_color,
         load_audio_format,
@@ -404,6 +447,8 @@ def _build_ui(page: ft.Page) -> None:
         if not value or value == clipboard_state["seen"]:
             return
         if not value.startswith(("http://", "https://")):
+            return
+        if not is_supported_media_url(value):
             return
         if value == (url_field.value or "").strip():
             return
@@ -2504,8 +2549,9 @@ def _build_ui(page: ft.Page) -> None:
         "shuffle": False, "loop": False, "sleep_deadline": None,
         "preview_token": 0,
     }
-    audio_player = ft.Audio(src="", autoplay=False, volume=1.0)
-    page.overlay.append(audio_player)
+    audio_player = _create_audio_player()
+    if not isinstance(audio_player, _NullAudioPlayer):
+        page.overlay.append(audio_player)
 
     player_title = ft.Text(
         "Sin reproducción", size=13, weight=ft.FontWeight.BOLD
