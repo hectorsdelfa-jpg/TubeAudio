@@ -111,13 +111,19 @@ def _create_audio_player(src: str):
 
     Si el paquete fallara, se devuelve el sustituto inofensivo:
     el reproductor queda desactivado pero la app funciona igual.
+
+    autoplay=True (v2.0.3): la canción debe empezar a sonar en
+    el mismo instante en que se pulsa ▶. Con autoplay=False, el
+    play() lanzado justo después de añadir el control al overlay
+    podía perderse en Android (la parte nativa aún no había
+    registrado el control) y había que pulsar Play otra vez.
     """
     if not src:
         return _NullAudioPlayer()
     try:
         import flet_audio
 
-        return flet_audio.Audio(src=src, autoplay=False, volume=1.0)
+        return flet_audio.Audio(src=src, autoplay=True, volume=1.0)
     except Exception:
         return _NullAudioPlayer()
 
@@ -2113,6 +2119,31 @@ def _build_ui(page: ft.Page) -> None:
     def hint(text: str) -> ft.Text:
         return ft.Text(text, size=12, italic=True)
 
+    def section_tile(title: str, icon, controls: list) -> ft.Container:
+        """Sección secundaria en un desplegable cerrado por
+        defecto (v2.0.3): la pantalla principal se queda solo con
+        lo esencial —buscar, pegar el enlace, la cola y la
+        calidad— y el resto se abre únicamente cuando se busca,
+        para que nadie se líe con un menú gigante."""
+        tile = ft.ExpansionTile(
+            title=ft.Text(title, size=16,
+                          weight=ft.FontWeight.BOLD),
+            leading=ft.Icon(icon, color=GREEN),
+            controls=list(controls),
+            initially_expanded=False,
+            bgcolor=CARD_BG,
+            collapsed_bgcolor=CARD_BG,
+            icon_color=GREEN,
+            collapsed_icon_color=GREEN,
+        )
+        return ft.Container(
+            content=tile,
+            bgcolor=CARD_BG,
+            border=ft.border.all(1, CARD_BORDER),
+            border_radius=14,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+        )
+
     if usb_supported():
         usb_content = ft.Column(
             [
@@ -2173,7 +2204,7 @@ def _build_ui(page: ft.Page) -> None:
         ]
     else:
         quality_step_controls = [
-            ft.Row([format_dropdown, bitrate_dropdown], spacing=10),
+            ft.Row([format_dropdown], spacing=10),
             ft.Row([quality_mode_dropdown], spacing=10),
             hint("MP3 sirve para todo. M4A guarda el audio "
                  "original sin recodificar; Opus, FLAC y WAV se "
@@ -2181,6 +2212,21 @@ def _build_ui(page: ft.Page) -> None:
             ft.Text("Perfiles rápidos", size=14,
                     weight=ft.FontWeight.BOLD),
             profiles_row,
+        ]
+
+    # El bitrate exacto es un ajuste técnico: vive en «Opciones
+    # avanzadas» (v2.0.3), no en la tarjeta de calidad, que se
+    # queda con el formato y los perfiles rápidos. En Android no
+    # hay bitrate (sin ffmpeg no se convierte a MP3).
+    bitrate_block: list = []
+    if not android_ui:
+        bitrate_block = [
+            ft.Text("Bitrate exacto de MP3", size=14,
+                    weight=ft.FontWeight.BOLD),
+            ft.Row([bitrate_dropdown]),
+            hint("Solo afecta a las descargas en MP3. Para todo "
+                 "lo demás, los perfiles rápidos de la tarjeta "
+                 "de calidad son más que suficiente."),
         ]
 
     search_card = ft.Container(
@@ -2511,10 +2557,6 @@ def _build_ui(page: ft.Page) -> None:
 
     queue_card_controls = [
         queue_summary,
-        ft.Row([parallel_dropdown]),
-        hint("Con 2 o 3 a la vez se va más rápido, pero YouTube "
-             "puede bloquear antes. Con un USB conectado, la cola "
-             "va de una en una."),
         ft.Row([pause_queue_button, clear_queue_button]),
         ft.Row([import_button]),
         hint("El .txt puede traer enlaces (YouTube, SoundCloud, "
@@ -2522,15 +2564,27 @@ def _build_ui(page: ft.Page) -> None:
              "uno por línea."),
         queue_column,
     ]
+    # El paralelismo y el programador son ajustes técnicos: se
+    # mudan a «Opciones avanzadas» (v2.0.3) y la tarjeta de la
+    # cola se queda solo con la cola.
+    parallel_block = [
+        ft.Text("Descargas en paralelo", size=14,
+                weight=ft.FontWeight.BOLD),
+        ft.Row([parallel_dropdown]),
+        hint("Con 2 o 3 a la vez se va más rápido, pero YouTube "
+             "puede bloquear antes. Con un USB conectado, la cola "
+             "va de una en una."),
+    ]
+    scheduler_block: list = []
     if not android_ui:
-        queue_card_controls.append(
+        scheduler_block = [
+            ft.Text("Programador de descargas", size=14,
+                    weight=ft.FontWeight.BOLD),
             ft.Row([schedule_field, schedule_button,
-                    unschedule_button])
-        )
-        queue_card_controls.append(
+                    unschedule_button]),
             hint("Programa una hora y deja la app abierta: la "
-                 "cola empezará sola a esa hora.")
-        )
+                 "cola empezará sola a esa hora."),
+        ]
     queue_card = ft.Container(
         content=ft.Column(
             [
@@ -2677,6 +2731,10 @@ def _build_ui(page: ft.Page) -> None:
         page.update()
 
     def _play_current() -> None:
+        """Arranca la reproducción al instante: play() y, si el
+        plugin lo rechaza (control recién creado), resume() de
+        respaldo. El Audio además nace con autoplay=True, así que
+        entre las dos vías la canción suena sin un segundo toque."""
         control = player_holder["control"]
         if control is None:
             return
@@ -2684,9 +2742,21 @@ def _build_ui(page: ft.Page) -> None:
             control.play()
             player_state["playing"] = True
         except Exception:
-            log("⚠️ El reproductor no pudo reproducir eso.")
-            _release_player()
+            try:
+                control.resume()
+                player_state["playing"] = True
+            except Exception:
+                log("⚠️ El reproductor no pudo reproducir eso.")
+                _release_player()
         _player_refresh()
+
+    def _reset_player_progress() -> None:
+        """Al cambiar de canción, la posición y la duración
+        vuelven a cero: si se quedaba la duración de la canción
+        anterior, el deslizador saltaba y se desincronizaba."""
+        player_state["duration_ms"] = 0
+        player_slider.value = 0
+        player_time.value = "0:00 / 0:00"
 
     def play_library_file(path: str) -> None:
         entries = library_state.get("entries") or scan_library(
@@ -2703,6 +2773,7 @@ def _build_ui(page: ft.Page) -> None:
         player_state["title"] = (
             tags.get("title") or Path(path).stem
         )
+        _reset_player_progress()
         if not _ensure_player(path):
             return
         _play_current()
@@ -2895,6 +2966,7 @@ def _build_ui(page: ft.Page) -> None:
             player_state["title"] = (
                 f"Vista previa: {item['title']}"
             )
+            _reset_player_progress()
             if not _ensure_player(stream_url):
                 player_state["stream"] = False
                 return
@@ -3423,6 +3495,19 @@ def _build_ui(page: ft.Page) -> None:
         ),
     )
 
+    # El recortador mm:ss es un ajuste técnico: vive en
+    # «Opciones avanzadas» (v2.0.3), no en la tarjeta del enlace.
+    trim_block: list = []
+    if not android_ui:
+        trim_block = [
+            ft.Text("Recortador de canciones", size=14,
+                    weight=ft.FontWeight.BOLD),
+            ft.Row([trim_start_field, trim_end_field]),
+            hint("Rellena inicio y fin (mm:ss) para bajar solo "
+                 "ese trozo de la próxima canción. Déjalo vacío "
+                 "para la canción entera."),
+        ]
+
     options_controls = []
     if not android_ui:
         options_controls.append(ft.Row([normalize_switch]))
@@ -3445,77 +3530,109 @@ def _build_ui(page: ft.Page) -> None:
             hint("Las descargas nuevas se guardarán ya ordenadas "
                  "en subcarpetas, según los datos de cada canción."),
             ft.Row([reorganize_button]),
-            ft.Text("Cookies de YouTube (opcional)", size=14,
-                    weight=ft.FontWeight.BOLD),
-            cookies_path_text,
-            ft.Row([pick_cookies_button, clear_cookies_button]),
-            hint("Si YouTube te bloquea con «confirma que no "
-                 "eres un robot», exporta las cookies de "
-                 "youtube.com a un archivo cookies.txt (con una "
-                 "extensión del navegador) y elígelo aquí."),
             ft.Text("Playlists recientes", size=14,
                     weight=ft.FontWeight.BOLD),
             recents_column,
-            ft.Text("Límite de velocidad", size=14,
-                    weight=ft.FontWeight.BOLD),
-            rate_dropdown,
-            hint("Limita lo que baja la app para no saturar el "
-                 "Wi-Fi de casa. Se aplica a las descargas que "
-                 "empiecen a partir de ahora."),
-            ft.Text("Copia de seguridad", size=14,
-                    weight=ft.FontWeight.BOLD),
-            ft.Row([export_backup_button, import_backup_button]),
-            hint("La copia guarda ajustes, playlists recientes, "
-                 "favoritos, historial y la lista de canciones "
-                 "ya descargadas. Se guarda como "
-                 "«tubeaudio-copia.json» en tu carpeta de música."),
-            ft.Text("Tema y diagnóstico", size=14,
-                    weight=ft.FontWeight.BOLD),
-            ft.Row([theme_dropdown, accent_dropdown]),
-            hint("El tema y el acento se aplican al cerrar y "
-                 "reabrir la app."),
-            ft.Row([diagnostics_button]),
-            diagnostics_text,
         ]
     )
+    # «Opciones avanzadas» (v2.0.3): todo lo técnico junto en un
+    # desplegable cerrado por defecto — cookies, paralelismo,
+    # programador, bitrate exacto, recortador, límite de
+    # velocidad, acción al terminar, acabado de audio, conversor,
+    # copia de seguridad y tema/diagnóstico.
+    advanced_controls = [
+        ft.Text("Cookies de YouTube (opcional)", size=14,
+                weight=ft.FontWeight.BOLD),
+        cookies_path_text,
+        ft.Row([pick_cookies_button, clear_cookies_button]),
+        hint("Si YouTube te bloquea con «confirma que no "
+             "eres un robot», exporta las cookies de "
+             "youtube.com a un archivo cookies.txt (con una "
+             "extensión del navegador) y elígelo aquí."),
+        *parallel_block,
+        *scheduler_block,
+        *bitrate_block,
+        *trim_block,
+        ft.Text("Límite de velocidad", size=14,
+                weight=ft.FontWeight.BOLD),
+        rate_dropdown,
+        hint("Limita lo que baja la app para no saturar el "
+             "Wi-Fi de casa. Se aplica a las descargas que "
+             "empiecen a partir de ahora."),
+        ft.Text("Copia de seguridad", size=14,
+                weight=ft.FontWeight.BOLD),
+        ft.Row([export_backup_button, import_backup_button]),
+        hint("La copia guarda ajustes, playlists recientes, "
+             "favoritos, historial y la lista de canciones "
+             "ya descargadas. Se guarda como "
+             "«tubeaudio-copia.json» en tu carpeta de música."),
+        ft.Text("Tema y diagnóstico", size=14,
+                weight=ft.FontWeight.BOLD),
+        ft.Row([theme_dropdown, accent_dropdown]),
+        hint("El tema y el acento se aplican al cerrar y "
+             "reabrir la app."),
+        ft.Row([diagnostics_button]),
+        diagnostics_text,
+    ]
     if android_ui:
-        options_controls.append(ft.Row([wifi_switch]))
-        options_controls.append(
+        advanced_controls.append(ft.Row([wifi_switch]))
+        advanced_controls.append(
             hint("Aviso honesto: esta versión de Flet no permite "
                  "saber si el móvil está en Wi-Fi o con datos, "
                  "así que la app te avisa al empezar la cola pero "
                  "no puede bloquearla sola.")
         )
     else:
-        options_controls.append(
+        advanced_controls.append(
             ft.Text("Al terminar la cola", size=14,
                     weight=ft.FontWeight.BOLD)
         )
-        options_controls.append(finish_dropdown)
-        options_controls.append(
+        advanced_controls.append(finish_dropdown)
+        advanced_controls.append(
             ft.Text("Acabado de audio", size=14,
                     weight=ft.FontWeight.BOLD)
         )
-        options_controls.append(ft.Row([trim_silence_switch]))
-        options_controls.append(fade_dropdown)
-        options_controls.append(
+        advanced_controls.append(ft.Row([trim_silence_switch]))
+        advanced_controls.append(fade_dropdown)
+        advanced_controls.append(
             hint("El acabado (silencios, fundidos e igualar "
                  "volumen) se aplica a las descargas convertidas "
                  "con ffmpeg.")
         )
-        options_controls.append(
+        advanced_controls.append(
             ft.Text("Conversor de audios", size=14,
                     weight=ft.FontWeight.BOLD)
         )
-        options_controls.append(
+        advanced_controls.append(
             ft.Row([convert_format_dropdown, convert_button])
         )
-        options_controls.append(
+        advanced_controls.append(
             hint("Convierte audios que ya tienes en el disco a "
                  "otro formato, sin volver a descargarlos. El "
                  "original no se toca.")
         )
 
+    folder_card = step_card(
+        4, ft.Icons.FOLDER, "Dónde va la música",
+        [
+            folder_path_text,
+            ft.Row([pick_folder_button, open_folder_button]),
+            ft.Row([grant_access_button]),
+            hint("Si cambias la carpeta, se queda guardada "
+                 "para siempre, aunque cierres la app."),
+            ft.Row([auto_update_switch]),
+            hint("Con las actualizaciones automáticas "
+                 "activadas, cuando salga una versión nueva "
+                 "la app se actualiza y se reinicia sola, sin "
+                 "que tengas que hacer nada."),
+        ],
+    )
+
+    # Pantalla principal (v2.0.3): solo lo esencial a la vista
+    # —buscar, pegar el enlace, calidad, descargar, la cola y el
+    # reproductor—. Todo lo demás vive en desplegables cerrados
+    # por defecto, y el registro sale de aquí: en PC tiene su
+    # propia pestaña «Consola» y en el móvil, su desplegable.
     music_controls = [
             search_card,
             clipboard_banner,
@@ -3529,17 +3646,6 @@ def _build_ui(page: ft.Page) -> None:
                          "PEGAR EL ENLACE. Si el enlace lleva una "
                          "playlist, la app te preguntará qué quieres "
                          "descargar."),
-                    *(
-                        [
-                            ft.Row([trim_start_field, trim_end_field]),
-                            hint("Recorte opcional: rellena inicio "
-                                 "y fin (mm:ss) para bajar solo ese "
-                                 "trozo de la canción. Déjalo vacío "
-                                 "para la canción entera."),
-                        ]
-                        if not android_ui
-                        else []
-                    ),
                 ],
             ),
             step_card(
@@ -3557,30 +3663,35 @@ def _build_ui(page: ft.Page) -> None:
             ),
             queue_card,
             player_card,
-            library_card,
-            history_card,
-            step_card(
-                4, ft.Icons.FOLDER, "Dónde va la música",
+            section_tile(
+                "Biblioteca", ft.Icons.LIBRARY_MUSIC,
+                [library_card],
+            ),
+            section_tile(
+                "Historial de descargas", ft.Icons.HISTORY,
+                [history_card],
+            ),
+            section_tile(
+                "Carpeta y actualizaciones", ft.Icons.FOLDER,
+                [folder_card],
+            ),
+            section_tile(
+                "Opciones", ft.Icons.TUNE, options_controls,
+            ),
+            section_tile(
+                "Opciones avanzadas", ft.Icons.SETTINGS,
+                advanced_controls,
+            ),
+            *(
                 [
-                    folder_path_text,
-                    ft.Row([pick_folder_button, open_folder_button]),
-                    ft.Row([grant_access_button]),
-                    hint("Si cambias la carpeta, se queda guardada "
-                         "para siempre, aunque cierres la app."),
-                    ft.Row([auto_update_switch]),
-                    hint("Con las actualizaciones automáticas "
-                         "activadas, cuando salga una versión nueva "
-                         "la app se actualiza y se reinicia sola, sin "
-                         "que tengas que hacer nada."),
-                ],
+                    section_tile(
+                        "Consola / Detalles", ft.Icons.TERMINAL,
+                        [log_toolbar, log_list],
+                    ),
+                ]
+                if android_ui
+                else []
             ),
-            step_card(
-                5, ft.Icons.TUNE, "Opciones",
-                options_controls,
-            ),
-            ft.Text("Detalles", size=14, weight=ft.FontWeight.BOLD),
-            log_toolbar,
-            log_list,
             ft.Divider(),
             ft.Text(LEGAL_FOOTER, size=11, italic=True),
     ]
@@ -3665,6 +3776,9 @@ def _build_ui(page: ft.Page) -> None:
         )
     else:
         page.scroll = None
+        # En su pestaña, el registro ocupa todo el alto (en la
+        # columna de Música llevaba una altura fija de 160).
+        log_list.height = None
         page.add(
             header_row,
             ft.Tabs(
@@ -3682,6 +3796,24 @@ def _build_ui(page: ft.Page) -> None:
                     ),
                     ft.Tab(text="Formatear USB", icon=ft.Icons.USB,
                            content=usb_content),
+                    # La consola, arriba y a un clic (v2.0.3):
+                    # justo a la derecha de «Formatear USB», en
+                    # vez de al final del todo de la pantalla.
+                    ft.Tab(
+                        text="Consola", icon=ft.Icons.TERMINAL,
+                        content=ft.Column(
+                            [
+                                ft.Text(
+                                    "Consola / Detalles", size=19,
+                                    weight=ft.FontWeight.BOLD,
+                                ),
+                                log_toolbar,
+                                log_list,
+                            ],
+                            spacing=10,
+                            expand=True,
+                        ),
+                    ),
                 ],
             ),
         )

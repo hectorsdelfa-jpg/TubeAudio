@@ -733,11 +733,65 @@ def _is_write_permission_error(exc: BaseException) -> bool:
 # ~/.tubeaudio/settings.json y se lee en cada arranque.
 # ---------------------------------------------------------------------------
 
-_SETTINGS_PATH = Path.home() / ".tubeaudio" / "settings.json"
+def _resolve_config_dir() -> Path:
+    """Carpeta de configuración con escritura garantizada.
+
+    En Android, Path.home() cae en la zona de trabajo de la app
+    empaquetada, que no es un sitio fiable para guardar datos
+    entre arranques: los ajustes se «guardaban» pero al reabrir
+    la app volvían los de por defecto (el fallo de la v2.0.2 con
+    el tema, que volvía solo al oscuro). Flet expone
+    FLET_APP_STORAGE_DATA, el directorio de datos propio y
+    persistente de la app: ahí van settings.json y sus archivos
+    hermanos (cola, archivo de descargadas e historial, que se
+    derivan de la misma carpeta). En PC se mantiene la ruta de
+    siempre, ~/.tubeaudio.
+    """
+    storage = os.environ.get("FLET_APP_STORAGE_DATA")
+    if storage:
+        return Path(storage) / ".tubeaudio"
+    return Path.home() / ".tubeaudio"
+
+
+_SETTINGS_PATH = _resolve_config_dir() / "settings.json"
+_LEGACY_SETTINGS_PATH = Path.home() / ".tubeaudio" / "settings.json"
+_CONFIG_MIGRATED = False
+
+
+def _migrate_legacy_config() -> None:
+    """Copia la configuración antigua a la nueva ruta si hace falta.
+
+    Solo en el primer arranque tras el cambio de ruta: si la
+    carpeta nueva aún no tiene settings.json pero la antigua
+    (~/.tubeaudio) sí, se copian settings.json y sus hermanos
+    para que nadie pierda sus ajustes al actualizar.
+    """
+    global _CONFIG_MIGRATED
+    if _CONFIG_MIGRATED:
+        return
+    _CONFIG_MIGRATED = True
+    try:
+        if _SETTINGS_PATH == _LEGACY_SETTINGS_PATH:
+            return
+        if _SETTINGS_PATH.exists():
+            return
+        legacy_dir = _LEGACY_SETTINGS_PATH.parent
+        if not legacy_dir.is_dir():
+            return
+        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        for name in ("settings.json", "queue.json", "archive.txt",
+                     "history.json"):
+            source = legacy_dir / name
+            target = _SETTINGS_PATH.parent / name
+            if source.is_file() and not target.exists():
+                target.write_bytes(source.read_bytes())
+    except Exception:
+        pass
 
 
 def _load_settings() -> dict:
     """Todo el settings.json como dict ({} si no existe o está roto)."""
+    _migrate_legacy_config()
     try:
         import json
 
@@ -748,13 +802,21 @@ def _load_settings() -> dict:
 
 
 def _save_settings(data: dict) -> None:
+    """Guardado inmediato y atómico: cada cambio de ajuste se
+    escribe en disco en el momento (archivo temporal + renombrar),
+    para que un cierre brusco no deje un settings.json a medias."""
+    _migrate_legacy_config()
     try:
         import json
 
         _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _SETTINGS_PATH.write_text(
+        tmp_path = _SETTINGS_PATH.parent / (
+            _SETTINGS_PATH.name + ".tmp"
+        )
+        tmp_path.write_text(
             json.dumps(data, ensure_ascii=False), encoding="utf-8"
         )
+        os.replace(tmp_path, _SETTINGS_PATH)
     except Exception:
         # Si no se puede guardar, la app sigue funcionando con los
         # valores actuales durante esta sesión.

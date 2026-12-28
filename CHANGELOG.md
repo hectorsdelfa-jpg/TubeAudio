@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.3] - 2026-12-28
+
+### Fixed
+- Android: los ajustes (tema, color de acento, carpeta y el resto de opciones) no se guardaban al cerrar la app. La configuración vivía en `~/.tubeaudio`, una ruta que en la app empaquetada de Android no persiste entre arranques. Ahora se guarda en el directorio de datos propio de la app (`FLET_APP_STORAGE_DATA`), con guardado inmediato y atómico en cada cambio; la configuración antigua se migra sola en el primer arranque y en PC la ruta es la de siempre.
+- Reproductor: pulsar ▶ en una canción o en una vista previa no siempre la hacía sonar (había que pulsar Play otra vez). El Audio nace ahora con `autoplay=True` y el arranque tiene `play()` con `resume()` de respaldo; al cambiar de canción, la posición y la duración se reinician para que el deslizador no se desincronice. Se mantiene la regla de la v2.0.2: ningún Audio sin fuente en `page.overlay` al arrancar.
+- Actualizador en Windows: al actualizar, la pantalla se quedaba en blanco con el error de «ya hay un proceso iniciado». El ayudante es ahora un PowerShell totalmente desacoplado que espera a que el proceso actual desaparezca del todo antes de copiar los archivos y relanzar la app una sola vez; en macOS el script hace la misma espera. Sin instancias duplicadas y sin que el usuario tenga que cerrar ni reabrir nada a mano.
+
+### Changed
+- Interfaz mucho más limpia: la pantalla principal muestra solo lo esencial (buscar, pegar el enlace, calidad y perfiles rápidos, descargar, la cola y el reproductor). Biblioteca, Historial, Carpeta y actualizaciones, Opciones y Opciones avanzadas son desplegables cerrados por defecto. En «Opciones avanzadas» vive todo lo técnico: cookies.txt, descargas en paralelo, programador, bitrate exacto de MP3, recortador mm:ss, límite de velocidad, acción al terminar, acabado de audio, conversor por lotes, copia de seguridad y tema/diagnóstico.
+- El registro (Detalles) sale del final de la pantalla: en PC es la pestaña «Consola», justo a la derecha de «Formatear USB», con el registro filtrable y sus acciones de copiar/guardar .txt; en el móvil va en el desplegable «Consola / Detalles».
+
 ## [2.0.2] - 2026-12-28
 
 ### Fixed

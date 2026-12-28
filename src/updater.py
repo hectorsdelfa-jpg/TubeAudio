@@ -3,9 +3,10 @@ updater.py — Auto-actualización de TubeAudio desde GitHub Releases.
 
 Solo biblioteca estándar. Comprueba la última Release del repo, compara
 versiones y, si hay una más nueva, descarga el .zip de la plataforma,
-lo deja en una carpeta temporal y lanza un script (.bat en Windows,
-.sh en macOS) que espera a que la app se cierre, sustituye los archivos
-de la instalación, relanza la app y se borra a sí mismo.
+lo deja en una carpeta temporal y lanza un script desacoplado
+(PowerShell en Windows, .sh en macOS) que espera a que el proceso
+actual desaparezca del todo, sustituye los archivos de la
+instalación, relanza la app y se borra a sí mismo.
 
 Nunca toca ~/.tubeaudio/ (ni settings.json ni el ffmpeg descargado):
 solo sustituye la carpeta de instalación del programa.
@@ -23,11 +24,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 REPO = "hectorsdelfa-jpg/TubeAudio"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
@@ -209,23 +211,57 @@ def can_self_update() -> bool:
     return False
 
 
-def _windows_bat(staging_root: Path, install_dir: Path, work_dir: Path) -> str:
+def _windows_detach_flags() -> int:
+    """Flags para lanzar el ayudante totalmente desacoplado.
+
+    Sin DETACHED_PROCESS + CREATE_NO_WINDOW, el .bat de la
+    v2.0.2 quedaba ligado a la ventana de la app: al cerrarse
+    esta, la copia se hacía con el proceso aún vivo (robocopy
+    sobre archivos bloqueados) y el nuevo TubeAudio.exe arrancaba
+    mientras el antiguo seguía en memoria, enseñando el error de
+    «ya hay un proceso iniciado» y la pantalla en blanco. Los
+    valores literales son los de la API de Windows, para que el
+    cálculo sea el mismo en cualquier plataforma.
+    """
+    flags = 0
+    flags |= getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return flags
+
+
+def _windows_ps1(
+    staging_root: Path, install_dir: Path, work_dir: Path, pid: int
+) -> str:
+    """Ayudante de actualización para Windows (PowerShell).
+
+    La clave: espera a que el proceso actual (pid) desaparezca
+    del todo antes de tocar un solo archivo, y solo entonces
+    copia y relanza. Nunca hay dos TubeAudio vivos a la vez.
+    """
     exe = install_dir / "TubeAudio.exe"
     return "\r\n".join([
-        "@echo off",
-        "timeout /t 2 /nobreak > nul",
-        f'robocopy "{staging_root}" "{install_dir}" /E /IS /IT /NFL /NDL /NJH /NJS /nc /ns /np',
-        f'start "" "{exe}"',
-        f'rd /s /q "{work_dir}"',
-        'del "%~f0"',
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"while (Get-Process -Id {pid} -ErrorAction "
+        "SilentlyContinue) { Start-Sleep -Milliseconds 500 }",
+        f'robocopy "{staging_root}" "{install_dir}" /E /IS /IT '
+        "/R:3 /W:2 /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null",
+        f'Start-Process "{exe}"',
+        f'Remove-Item -Recurse -Force "{work_dir}"',
+        "Remove-Item -Force $MyInvocation.MyCommand.Path",
         "",
     ])
 
 
-def _mac_sh(new_app: Path, current_app: Path, work_dir: Path) -> str:
+def _mac_sh(
+    new_app: Path, current_app: Path, work_dir: Path, pid: int
+) -> str:
     return "\n".join([
         "#!/bin/sh",
-        "sleep 2",
+        # Esperar a que el proceso actual muera del todo antes
+        # de sustituir el .app y relanzarlo (misma lección que
+        # en Windows: nunca dos instancias a la vez).
+        f"while kill -0 {pid} 2>/dev/null; do sleep 1; done",
         f'rm -rf "{current_app}"',
         f'ditto "{new_app}" "{current_app}"',
         f'open "{current_app}"',
@@ -281,14 +317,28 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
             if staging_root is None:
                 raise UpdateError("El archivo descargado no contiene "
                                   "TubeAudio.exe; no se ha tocado nada.")
-            bat_path = Path(tempfile.gettempdir()) / "update_tubeaudio.bat"
-            bat_path.write_text(
-                _windows_bat(staging_root, install_dir, work_dir),
+            ps1_path = (
+                Path(tempfile.gettempdir()) / "update_tubeaudio.ps1"
+            )
+            ps1_path.write_text(
+                _windows_ps1(
+                    staging_root, install_dir, work_dir, os.getpid()
+                ),
                 encoding="utf-8",
             )
             subprocess.Popen(
-                ["cmd.exe", "/c", str(bat_path)],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                [
+                    "powershell.exe", "-NoProfile",
+                    "-ExecutionPolicy", "Bypass",
+                    "-WindowStyle", "Hidden",
+                    "-File", str(ps1_path),
+                ],
+                creationflags=_windows_detach_flags(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                cwd=tempfile.gettempdir(),
             )
         else:
             extract_dir = work_dir / "extract"
@@ -306,7 +356,8 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
                                   "app; no se ha tocado nada.")
             sh_path = Path(tempfile.gettempdir()) / "update_tubeaudio.sh"
             sh_path.write_text(
-                _mac_sh(new_app, current_app, work_dir), encoding="utf-8"
+                _mac_sh(new_app, current_app, work_dir, os.getpid()),
+                encoding="utf-8",
             )
             sh_path.chmod(0o755)
             subprocess.Popen(["/bin/sh", str(sh_path)], start_new_session=True)
@@ -317,6 +368,10 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
         shutil.rmtree(work_dir, ignore_errors=True)
         raise UpdateError(f"No se pudo preparar la actualización: {exc}") from exc
 
-    # El script de actualización ya está en marcha y esperando: salimos
-    # para desbloquear los archivos de la instalación actual.
+    # El ayudante ya está en marcha, desacoplado y esperando a
+    # que este proceso desaparezca: le damos un instante para
+    # asentarse y salimos del todo (cerrando la ventana, los
+    # puertos y los bloqueos de archivos) para que pueda
+    # sustituir la instalación y relanzar la app nueva.
+    time.sleep(0.5)
     os._exit(0)
