@@ -1887,7 +1887,10 @@ def download(
         )
     # v1.4.0: limpia el enlace (quita listas pegadas si no se pidieron,
     # acepta enlaces cortos, de Shorts, etc.) y avisa de lo que ha hecho.
-    clean_url, clean_note = clean_youtube_url(raw_url, download_playlist)
+    # Desde v2.0 (Bloque 5) también pasan enlaces de otras
+    # plataformas que yt-dlp soporta (SoundCloud, Bandcamp…): esos
+    # no se tocan.
+    clean_url, clean_note = clean_media_url(raw_url, download_playlist)
     if clean_note and on_progress is not None:
         on_progress("processing", None, clean_note)
 
@@ -2171,10 +2174,15 @@ def download(
                             ANDROID_WRITE_ERROR_MESSAGE
                         ) from exc
                     entry_url = str(entry.get("url") or "")
-                    if not entry_url and entry.get("id"):
+                    if not entry_url and entry.get("id") \
+                            and is_youtube_url(clean_url):
                         entry_url = (
                             "https://www.youtube.com/watch?v="
                             f"{entry['id']}"
+                        )
+                    if not entry_url:
+                        entry_url = str(
+                            entry.get("webpage_url") or clean_url
                         )
                     failures.append({
                         "title": entry_title,
@@ -2726,3 +2734,137 @@ def get_stream_url(media_url: str) -> Optional[str]:
     pool = audio_only or formats
     best = max(pool, key=lambda f: f.get("abr") or 0)
     return best.get("url")
+
+
+# ---------------------------------------------------------------------------
+# Bloque 5 (v2.0): multi-plataforma y copia de seguridad
+# ---------------------------------------------------------------------------
+
+_YOUTUBE_SUFFIXES = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+
+
+def is_youtube_url(url) -> bool:
+    """True si el enlace es de YouTube (o sus dominios cortos)."""
+    try:
+        host = (_urlparse(str(url or "")).netloc or "").lower()
+        host = host.split(":")[0]
+    except Exception:
+        return False
+    return any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in _YOUTUBE_SUFFIXES
+    )
+
+
+def classify_media_url(url) -> str:
+    """
+    Como classify_youtube_url pero para cualquier plataforma:
+    los enlaces que no son de YouTube devuelven "external" y los
+    resuelve yt-dlp (SoundCloud, Bandcamp y cientos de sitios).
+    """
+    if is_youtube_url(url):
+        kind = classify_youtube_url(url)
+        return {
+            "playlist": "youtube_playlist",
+            "song_with_list": "youtube_song_with_list",
+        }.get(kind, "youtube_song")
+    return "external"
+
+
+def clean_media_url(url, download_playlist: bool):
+    """
+    Limpia el enlace según su plataforma: los de YouTube pasan
+    por el limpiador de siempre; los demás van tal cual a yt-dlp.
+    """
+    raw = (url or "").strip()
+    if is_youtube_url(raw):
+        return clean_youtube_url(raw, download_playlist)
+    return raw, ""
+
+
+def export_backup() -> dict:
+    """
+    Copia de seguridad (Bloque 5): ajustes (incluye recientes y
+    favoritos), el archive.txt de canciones ya bajadas, la cola
+    pendiente y el historial, en un solo diccionario JSON.
+    """
+    archive_file = archive_path()
+    archive_lines: list[str] = []
+    if archive_file.is_file():
+        try:
+            archive_lines = [
+                line
+                for line in archive_file.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if line.strip()
+            ]
+        except OSError:
+            archive_lines = []
+    queue = [
+        {
+            "url": item["url"],
+            "playlist": item["playlist"],
+            "usb": item["usb"],
+            "range": (
+                list(item["range"]) if item.get("range") else None
+            ),
+        }
+        for item in load_saved_queue()
+    ]
+    return {
+        "app": "TubeAudio",
+        "backup_version": 1,
+        "settings": _load_settings(),
+        "archive": archive_lines,
+        "queue": queue,
+        "history": load_history(),
+    }
+
+
+def import_backup(data: dict) -> list[str]:
+    """
+    Restaura una copia creada con export_backup(). Devuelve la
+    lista de avisos (lo que no se pudo restaurar y por qué).
+    """
+    warnings: list[str] = []
+    if not isinstance(data, dict) or data.get("app") != "TubeAudio":
+        raise DownloadError(
+            "Ese archivo no es una copia de TubeAudio."
+        )
+    settings = data.get("settings")
+    if isinstance(settings, dict):
+        _save_settings(settings)
+    else:
+        warnings.append("La copia no traía ajustes.")
+    archive_lines = data.get("archive")
+    if isinstance(archive_lines, list):
+        try:
+            archive_path().parent.mkdir(parents=True, exist_ok=True)
+            archive_path().write_text(
+                "\n".join(
+                    str(line) for line in archive_lines if line
+                ) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            warnings.append("No se pudo restaurar el archive.txt.")
+    history = data.get("history")
+    if isinstance(history, list):
+        try:
+            history_file_path().parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            history_file_path().write_text(
+                json.dumps(
+                    [h for h in history if isinstance(h, dict)],
+                    ensure_ascii=False, indent=1,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            warnings.append("No se pudo restaurar el historial.")
+    queue = data.get("queue")
+    if isinstance(queue, list):
+        save_queue(queue)
+    return warnings
