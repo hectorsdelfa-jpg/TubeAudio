@@ -1,10 +1,5 @@
 # Changelog
 
-## [Próxima versión]
-
-### Fixed
-- Actualizador en Windows: al actualizar, `TubeAudio.exe` no se sobrescribía y la app vieja se relanzaba en silencio. El proceso que se esperaba era el de Python, pero el ejecutable lo mantenía bloqueado el proceso anfitrión que corre desde la carpeta de instalación (ERROR 32) y la copia fallaba sin dejar rastro. El ayudante PowerShell ahora: cierra todo proceso que corra desde la carpeta destino antes de copiar, localiza él mismo la carpeta que contiene el nuevo TubeAudio.exe dentro de lo extraído, registra toda la salida de la copia y su código en `%TEMP%\tubeaudio_update.log` (éxito < 8, error ≥ 8), si la copia falla muestra un aviso claro y no toca nada (ni relanza la versión vieja ni limpia), relanza con la carpeta de trabajo explícita (con explorer.exe de respaldo y la hora anotada en el registro) y solo limpia la carpeta temporal y el script cuando la copia terminó bien. El lanzamiento desde Python ya era totalmente desacoplado (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, -ExecutionPolicy Bypass -WindowStyle Hidden) y se mantiene.
-
 ## [3.0.0] - 2026-12-28
 
 TubeAudio deja de ser «un descargador con reproductor» y pasa a ser una suite completa: el descargador profesional de siempre, el gestor/organizador/USB, y un reproductor de música completo estilo Spotify/SoundCloud en Windows, macOS y Android.
@@ -25,6 +20,7 @@ TubeAudio deja de ser «un descargador con reproductor» y pasa a ser una suite 
 - Arquitectura modular nueva: `library_store.py` (playlists/marcadores/estadísticas), `lrc.py` (letras) y `cover_art.py` (carátulas y color), con la persistencia atómica de siempre.
 
 ### Fixed
+- Actualizador en Windows: al actualizar, `TubeAudio.exe` no se sobrescribía y la app vieja se relanzaba en silencio (el ejecutable lo mantenía bloqueado el proceso anfitrión que corre desde la carpeta de instalación, ERROR 32, y la copia fallaba sin dejar rastro). El ayudante PowerShell ahora cierra todo proceso que corra desde la carpeta destino antes de copiar, localiza él mismo la carpeta con el nuevo TubeAudio.exe, registra la copia y su código en `%TEMP%\tubeaudio_update.log` (éxito < 8, error ≥ 8), avisa con un MessageBox si la copia falla sin tocar nada, relanza con la carpeta de trabajo explícita (respaldo: explorer.exe) y solo limpia cuando la copia terminó bien.
 - **Blindaje total de ffmpeg/ffprobe (el error «Unable to embed using ffprobe & ffmpeg; ffprobe not found» al descargar un .m4a en Windows)**: yt-dlp incrusta carátula y metadatos con ffprobe, y la app no lo buscaba en ningún sitio —el zip auto-descargado de Windows lo traía y la extracción lo tiraba, y en macOS la fuente ni lo incluía (y su endpoint «getrelease» ha muerto con un 410)—.
   - Los builds de Windows y macOS **empaquetan ffmpeg Y ffprobe** en `src/bin/` (BtbN en Windows; ffbinaries-prebuilt 6.1 en macOS), y el workflow **falla si alguno de los dos no quedó dentro del artefacto**.
   - Helper único `get_ffmpeg_dir()`: carpeta empaquetada (`sys._MEIPASS`, `bin/` del bundle, junto al ejecutable), caché de la app o PATH; se pasa como `ffmpeg_location` a yt-dlp y a todo el postprocesado propio (conversión, recortes, fundidos, normalización). La auto-descarga de respaldo ahora baja la pareja completa.
