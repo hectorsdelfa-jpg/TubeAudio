@@ -1,5 +1,10 @@
 # Changelog
 
+## [Próxima versión]
+
+### Fixed
+- Actualizador en Windows: al actualizar, `TubeAudio.exe` no se sobrescribía y la app vieja se relanzaba en silencio. El proceso que se esperaba era el de Python, pero el ejecutable lo mantenía bloqueado el proceso anfitrión que corre desde la carpeta de instalación (ERROR 32) y la copia fallaba sin dejar rastro. El ayudante PowerShell ahora: cierra todo proceso que corra desde la carpeta destino antes de copiar, localiza él mismo la carpeta que contiene el nuevo TubeAudio.exe dentro de lo extraído, registra toda la salida de la copia y su código en `%TEMP%\tubeaudio_update.log` (éxito < 8, error ≥ 8), si la copia falla muestra un aviso claro y no toca nada (ni relanza la versión vieja ni limpia), relanza con la carpeta de trabajo explícita (con explorer.exe de respaldo y la hora anotada en el registro) y solo limpia la carpeta temporal y el script cuando la copia terminó bien. El lanzamiento desde Python ya era totalmente desacoplado (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, -ExecutionPolicy Bypass -WindowStyle Hidden) y se mantiene.
+
 ## [3.0.0] - 2026-12-28
 
 TubeAudio deja de ser «un descargador con reproductor» y pasa a ser una suite completa: el descargador profesional de siempre, el gestor/organizador/USB, y un reproductor de música completo estilo Spotify/SoundCloud en Windows, macOS y Android.

@@ -231,24 +231,109 @@ def _windows_detach_flags() -> int:
 
 
 def _windows_ps1(
-    staging_root: Path, install_dir: Path, work_dir: Path, pid: int
+    extract_dir: Path, install_dir: Path, work_dir: Path, pid: int
 ) -> str:
     """Ayudante de actualización para Windows (PowerShell).
 
-    La clave: espera a que el proceso actual (pid) desaparezca
-    del todo antes de tocar un solo archivo, y solo entonces
-    copia y relanza. Nunca hay dos TubeAudio vivos a la vez.
+    Lecciones de la actualización v2.0.3 → v3.0.0 (el .exe no se
+    sobrescribía y la app vieja se relanzaba en silencio):
+
+    - El PID que se espera es el del proceso Python, pero el
+      TubeAudio.exe que hay que sustituir lo tiene bloqueado el
+      proceso anfitrión (Flutter) y cualquier hijo que corra
+      desde la carpeta de instalación (ERROR 32). Por eso, tras
+      la espera, se cierra TODO proceso cuya ruta viva en la
+      carpeta destino antes de copiar.
+    - La copia ya no se silencia: su salida entera y su código
+      de salida van a %TEMP%\\tubeaudio_update.log (en robocopy,
+      < 8 es éxito y >= 8 es error).
+    - La raíz de la copia se localiza dentro de la propia
+      carpeta extraída buscando TubeAudio.exe, sin asumir el
+      primer nivel.
+    - Si la copia falla (>= 8), no se borra nada ni se relanza
+      la versión vieja en silencio: MessageBox claro con la ruta
+      del registro y salida sin tocar la instalación.
+    - El relanzado usa la carpeta de trabajo explícita y, si
+      falla, recurre a explorer.exe; hora y resultado quedan en
+      el registro. La limpieza (carpeta temporal y este script)
+      solo ocurre cuando la copia terminó bien.
     """
     exe = install_dir / "TubeAudio.exe"
     return "\r\n".join([
         "$ErrorActionPreference = 'SilentlyContinue'",
+        "$LogPath = Join-Path $env:TEMP 'tubeaudio_update.log'",
+        "function Write-UpdateLog($Msg) { Add-Content -Path "
+        "$LogPath -Value ((Get-Date -Format "
+        "'yyyy-MM-dd HH:mm:ss') + ' ' + $Msg) }",
+        "Write-UpdateLog '=== Actualización de TubeAudio: "
+        "inicio ==='",
         f"while (Get-Process -Id {pid} -ErrorAction "
         "SilentlyContinue) { Start-Sleep -Milliseconds 500 }",
-        f'robocopy "{staging_root}" "{install_dir}" /E /IS /IT '
-        "/R:3 /W:2 /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null",
-        f'Start-Process "{exe}"',
+        "Write-UpdateLog 'El proceso principal ya se cerró.'",
+        "Get-CimInstance Win32_Process | Where-Object { "
+        "$_.ExecutablePath -and $_.ExecutablePath.StartsWith("
+        f'"{install_dir}", [System.StringComparison]::'
+        "OrdinalIgnoreCase) } | ForEach-Object { "
+        "Write-UpdateLog ('Cerrando el proceso ' + "
+        "$_.ProcessId + ' (' + $_.Name + '), que corría desde "
+        "la carpeta de instalación.'); Stop-Process -Id "
+        "$_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        "Start-Sleep -Milliseconds 800",
+        "$ExeItem = Get-ChildItem -Path "
+        f'"{extract_dir}" -Filter \'TubeAudio.exe\' -Recurse '
+        "-File -ErrorAction SilentlyContinue | "
+        "Select-Object -First 1",
+        "if (-not $ExeItem) {",
+        "    Write-UpdateLog 'ERROR: no se encontró "
+        "TubeAudio.exe dentro de la carpeta extraída.'",
+        "    Add-Type -AssemblyName System.Windows.Forms",
+        "    [System.Windows.Forms.MessageBox]::Show("
+        "'La actualización de TubeAudio falló: no se encontró "
+        "el ejecutable nuevo en la descarga. Se mantiene la "
+        "versión anterior. Registro: ' + $LogPath, "
+        "'TubeAudio - Actualización fallida', 'OK', 'Error') "
+        "| Out-Null",
+        "    exit 1",
+        "}",
+        "$SourceRoot = $ExeItem.Directory.FullName",
+        "Write-UpdateLog ('Carpeta origen de la copia: ' + "
+        "$SourceRoot)",
+        f'$RcOutput = robocopy "$SourceRoot" "{install_dir}" '
+        "/E /IS /IT /R:3 /W:2 /NP",
+        "$RcCode = $LASTEXITCODE",
+        "$RcOutput | ForEach-Object { Write-UpdateLog $_ }",
+        "Write-UpdateLog ('La copia terminó con código ' + "
+        "$RcCode)",
+        "if ($RcCode -ge 8) {",
+        "    Write-UpdateLog 'ERROR: la copia falló; no se "
+        "relanza la versión vieja ni se limpia nada.'",
+        "    Add-Type -AssemblyName System.Windows.Forms",
+        "    [System.Windows.Forms.MessageBox]::Show("
+        "'La actualización de TubeAudio falló al copiar los "
+        "archivos (código ' + $RcCode + '). Se mantiene la "
+        "versión anterior. Registro: ' + $LogPath, "
+        "'TubeAudio - Actualización fallida', 'OK', 'Error') "
+        "| Out-Null",
+        "    exit 1",
+        "}",
+        "try {",
+        f'    $NewProc = Start-Process -FilePath "{exe}" '
+        f'-WorkingDirectory "{install_dir}" -PassThru '
+        "-ErrorAction Stop",
+        "    Write-UpdateLog ('App relanzada a las ' + "
+        "(Get-Date -Format 'HH:mm:ss') + ' con PID ' + "
+        "$NewProc.Id + '.')",
+        "} catch {",
+        "    Write-UpdateLog ('El relanzado directo falló: ' "
+        "+ $_.Exception.Message)",
+        f'    & explorer.exe "{exe}"',
+        "    Write-UpdateLog ('Relanzada con explorer.exe a "
+        "las ' + (Get-Date -Format 'HH:mm:ss') + '.')",
+        "}",
         f'Remove-Item -Recurse -Force "{work_dir}"',
         "Remove-Item -Force $MyInvocation.MyCommand.Path",
+        "Write-UpdateLog '=== Actualización aplicada y "
+        "limpieza hecha ==='",
         "",
     ])
 
@@ -322,7 +407,7 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
             )
             ps1_path.write_text(
                 _windows_ps1(
-                    staging_root, install_dir, work_dir, os.getpid()
+                    extract_dir, install_dir, work_dir, os.getpid()
                 ),
                 encoding="utf-8",
             )
