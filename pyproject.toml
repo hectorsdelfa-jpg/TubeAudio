@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "flet==0.28.3",
-    "yt-dlp>=2024.8.6",
+    "yt-dlp>=2026.12.12",
     "flet-permission-handler==0.1.0",
 ]
 
