@@ -593,10 +593,14 @@ def _build_ui(page: ft.Page) -> None:
     update_progress = ft.ProgressBar(value=0, visible=False)
     update_progress_text = ft.Text("", visible=False)
     update_android_note = ft.Text(
-        "La descarga se hace con el navegador: cuando termines de "
-        "instalar, puedes borrar el APK anterior de tu carpeta "
-        "Descargas para que no se acumulen.",
+        "La descarga se hace con el navegador. Si el tuyo se queda "
+        "al 100% sin terminar (pasa con Brave), copia el enlace y "
+        "pégalo en Chrome. Al terminar de instalar, puedes borrar "
+        "el APK anterior de tu carpeta Descargas.",
         size=12, italic=True, visible=is_android(),
+    )
+    copy_link_button = ft.TextButton(
+        "Copiar enlace de descarga", visible=is_android()
     )
     later_button = ft.TextButton("Más tarde")
     now_button = ft.ElevatedButton("Actualizar ahora")
@@ -608,6 +612,7 @@ def _build_ui(page: ft.Page) -> None:
                 update_progress,
                 update_progress_text,
                 update_android_note,
+                copy_link_button,
             ],
             tight=True,
         ),
@@ -631,6 +636,18 @@ def _build_ui(page: ft.Page) -> None:
             page.update()
 
     later_button.on_click = lambda _e: close_update_dialog()
+
+    def copy_update_link(_e) -> None:
+        info = update_info.get("info") or {}
+        url = info.get("download_url") or ""
+        if url:
+            page.set_clipboard(url)
+            update_android_note.value = (
+                "Enlace copiado: pégalo en Chrome para descargar el APK."
+            )
+            page.update()
+
+    copy_link_button.on_click = copy_update_link
 
     def show_update_dialog(info: dict) -> None:
         update_info["info"] = info
