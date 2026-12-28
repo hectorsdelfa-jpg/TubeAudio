@@ -2868,3 +2868,100 @@ def import_backup(data: dict) -> list[str]:
     if isinstance(queue, list):
         save_queue(queue)
     return warnings
+
+
+# ---------------------------------------------------------------------------
+# Bloque 6 (v2.0): temas y diagnóstico
+# ---------------------------------------------------------------------------
+
+THEME_MODES = ("dark", "light", "amoled")
+DEFAULT_THEME_MODE = "dark"
+ACCENT_COLORS = {
+    "verde": "#16a34a",
+    "azul": "#2563eb",
+    "morado": "#7c3aed",
+    "naranja": "#ea580c",
+    "rosa": "#db2777",
+    "rojo": "#dc2626",
+}
+DEFAULT_ACCENT = "verde"
+
+
+def load_theme_mode() -> str:
+    value = _load_settings().get("theme_mode")
+    return value if value in THEME_MODES else DEFAULT_THEME_MODE
+
+
+def save_theme_mode(mode: str) -> None:
+    data = _load_settings()
+    data["theme_mode"] = (
+        mode if mode in THEME_MODES else DEFAULT_THEME_MODE
+    )
+    _save_settings(data)
+
+
+def load_accent_color() -> str:
+    value = _load_settings().get("accent_color")
+    return value if value in ACCENT_COLORS else DEFAULT_ACCENT
+
+
+def save_accent_color(name: str) -> None:
+    data = _load_settings()
+    data["accent_color"] = (
+        name if name in ACCENT_COLORS else DEFAULT_ACCENT
+    )
+    _save_settings(data)
+
+
+def run_diagnostics(output_dir=None) -> dict:
+    """
+    Comprobación del sistema (Bloque 6): versión de yt-dlp,
+    ffmpeg presente y su versión, YouTube alcanzable, espacio
+    libre en la carpeta de destino y plataforma.
+    """
+    result: dict = {"platform": sys.platform}
+    try:
+        import yt_dlp
+
+        result["ytdlp_version"] = yt_dlp.version.__version__
+    except Exception:
+        result["ytdlp_version"] = None
+    ffmpeg_location = find_ffmpeg()
+    result["ffmpeg_path"] = ffmpeg_location
+    result["ffmpeg_version"] = None
+    binary = _ffmpeg_binary(ffmpeg_location)
+    if binary is not None:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                [binary, "-version"],
+                capture_output=True, timeout=15,
+            )
+            first = proc.stdout.decode(
+                "utf-8", "replace"
+            ).splitlines()
+            if first:
+                result["ffmpeg_version"] = first[0].strip()
+        except Exception:
+            pass
+    try:
+        import urllib.request
+
+        request = urllib.request.Request(
+            "https://www.youtube.com/generate_204",
+            method="GET",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result["youtube_reachable"] = response.status in (
+                200, 204,
+            )
+    except Exception:
+        result["youtube_reachable"] = False
+    try:
+        target = Path(output_dir) if output_dir else Path.home()
+        result["disk_free_bytes"] = shutil.disk_usage(target).free
+    except Exception:
+        result["disk_free_bytes"] = None
+    result["android"] = is_android()
+    return result
