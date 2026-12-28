@@ -587,11 +587,27 @@ def default_output_dir() -> Path:
     sistema (antes era Descargas y nadie la encontraba):
 
     - Escritorio (Windows/macOS/Linux): ~/Music, tal cual.
-    - Android: la carpeta de datos de la app (ver _android_internal_dir).
+    - Android: la carpeta pública Música/TubeAudio si se puede
+      escribir en ella (con el permiso de acceso a todos los
+      archivos concedido); si no, la carpeta interna de la app,
+      que nunca falla (ver _android_internal_dir).
     """
     if is_android():
+        public = _android_public_music_dir()
+        if _is_writable_dir(public):
+            return public
         return _android_internal_dir()
     return Path.home() / "Music"
+
+
+def _android_public_music_dir() -> Path:
+    """La carpeta pública de música del sistema (la visible)."""
+    return Path("/storage/emulated/0/Music") / "TubeAudio"
+
+
+def is_android_internal_folder(folder) -> bool:
+    """True si la carpeta es la interna de refugio de Android."""
+    return is_android() and Path(folder) == _android_internal_dir()
 
 
 def _is_writable_dir(folder: Path) -> bool:
@@ -623,7 +639,9 @@ def _android_internal_dir() -> Path:
 
 ANDROID_WRITE_ERROR_MESSAGE = (
     "Android no permite escribir en esa carpeta (permisos del "
-    "sistema). Pulsa «Cambiar carpeta» y elige otra carpeta."
+    "sistema). Pulsa «Cambiar carpeta» y elige otra carpeta, o "
+    "activa el acceso completo en Ajustes → Aplicaciones → "
+    "TubeAudio → Permisos → «Acceso a todos los archivos»."
 )
 
 
@@ -793,6 +811,278 @@ def archive_path() -> Path:
     return _SETTINGS_PATH.parent / "archive.txt"
 
 
+# ---------------------------------------------------------------------------
+# Organización automática en subcarpetas (todas las plataformas)
+#
+# Ajuste con memoria «organize_mode»: las descargas nuevas se mueven
+# al terminar a la subcarpeta que toque según los metadatos de
+# yt-dlp, y reorganize_folder() hace lo mismo con los audios que ya
+# estén en la carpeta, leyendo sus etiquetas (ID3 en MP3, átomos de
+# iTunes en M4A; WebM rara vez trae artista/álbum y se queda como
+# «Desconocido»). Nunca se sobrescribe: si el destino existe, el
+# archivo se queda donde está.
+# ---------------------------------------------------------------------------
+
+ORGANIZE_MODES = ("none", "playlist", "artist", "artist_album")
+DEFAULT_ORGANIZE_MODE = "none"
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".webm"}
+UNKNOWN_LABEL = "Desconocido"
+
+
+def normalize_organize_mode(value) -> str:
+    """Normaliza el modo de organización a uno de los permitidos."""
+    text = str(value or "").strip()
+    return text if text in ORGANIZE_MODES else DEFAULT_ORGANIZE_MODE
+
+
+def load_organize_mode() -> str:
+    """Modo de organización guardado (clave organize_mode)."""
+    return normalize_organize_mode(_load_settings().get("organize_mode"))
+
+
+def save_organize_mode(mode: str) -> None:
+    """Guarda el modo de organización elegido."""
+    data = _load_settings()
+    data["organize_mode"] = normalize_organize_mode(mode)
+    _save_settings(data)
+
+
+def _organize_target_dir(base: Path, mode: str, artist: str,
+                         album: str, playlist_title: str):
+    """Subcarpeta destino según el modo, o None si no hay que mover."""
+    if mode == "playlist":
+        if playlist_title:
+            return base / sanitize_filename(playlist_title)
+        return None
+    if mode == "artist":
+        return base / sanitize_filename(artist or UNKNOWN_LABEL)
+    if mode == "artist_album":
+        return (
+            base
+            / sanitize_filename(artist or UNKNOWN_LABEL)
+            / sanitize_filename(album or UNKNOWN_LABEL)
+        )
+    return None
+
+
+def _move_no_overwrite(src: Path, dest_dir: Path) -> Path:
+    """Mueve src dentro de dest_dir; si el nombre ya existe, no toca nada."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if dest == src or dest.exists():
+        return src
+    shutil.move(str(src), str(dest))
+    return dest
+
+
+def _entry_artist_album(entry) -> tuple[str, str]:
+    """(artista, álbum) de una entrada de yt-dlp, con relevos."""
+    if not isinstance(entry, dict):
+        return "", ""
+    artist = (
+        entry.get("artist")
+        or entry.get("uploader")
+        or entry.get("channel")
+        or ""
+    )
+    album = entry.get("album") or ""
+    return str(artist).strip(), str(album).strip()
+
+
+def _organize_downloaded(files, info, out_dir: Path, mode: str,
+                         download_playlist: bool) -> list[str]:
+    """Mueve las descargas nuevas a su subcarpeta según el modo."""
+    entries: list[dict] = []
+    playlist_title = ""
+    if isinstance(info, dict):
+        raw = info.get("entries")
+        if isinstance(raw, list):
+            entries = [e for e in raw if isinstance(e, dict)]
+            playlist_title = str(info.get("title", "")) if download_playlist else ""
+        else:
+            entries = [info]
+
+    def _match_entry(file_name: str, index: int):
+        stem = Path(file_name).stem
+        for entry in entries:
+            title = str(entry.get("title", ""))
+            if title and sanitize_filename(clean_title(title)) == stem:
+                return entry
+        if index < len(entries):
+            return entries[index]
+        return entries[0] if entries else {}
+
+    result = []
+    for index, file_path in enumerate(files):
+        src = Path(file_path)
+        artist, album = _entry_artist_album(_match_entry(src.name, index))
+        target = _organize_target_dir(
+            out_dir, mode, artist, album, playlist_title
+        )
+        if target is None or not src.exists():
+            result.append(file_path)
+            continue
+        try:
+            result.append(str(_move_no_overwrite(src, target)))
+        except OSError:
+            result.append(file_path)
+    return result
+
+
+def _decode_id3_text(raw: bytes) -> str:
+    """Decodifica un marco de texto ID3 según su byte de codificación."""
+    if not raw:
+        return ""
+    encoding, payload = raw[0], raw[1:]
+    try:
+        if encoding == 0:
+            text = payload.decode("latin-1")
+        elif encoding == 1:
+            text = payload.decode("utf-16")
+        elif encoding == 2:
+            text = payload.decode("utf-16-be")
+        else:
+            text = payload.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return text.strip("\x00").strip()
+
+
+def _read_id3_tags(path: Path) -> dict:
+    """Artista y álbum de un MP3: ID3v2 (TPE1/TALB) o ID3v1."""
+    data = path.read_bytes()
+    tags: dict = {}
+    if data[:3] == b"ID3" and len(data) > 10:
+        version = data[3]
+        size = 0
+        for byte in data[6:10]:
+            size = (size << 7) | (byte & 0x7F)
+        pos, end = 10, min(len(data), 10 + size)
+        while pos + 10 <= end:
+            frame_id = data[pos:pos + 4].decode("latin-1")
+            if any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                   for c in frame_id):
+                break
+            if version == 4:
+                frame_size = 0
+                for byte in data[pos + 4:pos + 8]:
+                    frame_size = (frame_size << 7) | (byte & 0x7F)
+            else:
+                frame_size = int.from_bytes(data[pos + 4:pos + 8], "big")
+            frame = data[pos + 10:pos + 10 + frame_size]
+            if frame_id == "TPE1":
+                tags["artist"] = _decode_id3_text(frame)
+            elif frame_id == "TALB":
+                tags["album"] = _decode_id3_text(frame)
+            pos += 10 + frame_size
+    if not tags.get("artist") and len(data) > 128 and data[-128:-125] == b"TAG":
+        tail = data[-128:]
+        tags["artist"] = tail[33:63].decode("latin-1").strip("\x00").strip()
+        tags["album"] = tail[63:93].decode("latin-1").strip("\x00").strip()
+    return {k: v for k, v in tags.items() if v}
+
+
+def _m4a_atoms(data: bytes, start: int, end: int):
+    """Itera los átomos de un MP4/M4A: (tipo, inicio_datos, fin)."""
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            break
+        yield kind, pos + header, pos + size
+        pos += size
+
+
+def _find_atom(data: bytes, start: int, end: int, wanted: bytes):
+    for kind, s, e in _m4a_atoms(data, start, end):
+        if kind == wanted:
+            return s, e
+    return None
+
+
+def _read_m4a_tags(path: Path) -> dict:
+    """Artista y álbum de un M4A (átomos de iTunes ©ART/aART/©alb)."""
+    data = path.read_bytes()
+    moov = _find_atom(data, 0, len(data), b"moov")
+    if not moov:
+        return {}
+    udta = _find_atom(data, moov[0], moov[1], b"udta")
+    if not udta:
+        return {}
+    meta = _find_atom(data, udta[0], udta[1], b"meta")
+    if not meta:
+        return {}
+    ilst = _find_atom(data, meta[0] + 4, meta[1], b"ilst")
+    if not ilst:
+        return {}
+    names = {b"\xa9ART": "artist", b"aART": "artist", b"\xa9alb": "album"}
+    tags: dict = {}
+    for kind, s, e in _m4a_atoms(data, ilst[0], ilst[1]):
+        if kind not in names:
+            continue
+        data_atom = _find_atom(data, s, e, b"data")
+        if data_atom and data_atom[1] - data_atom[0] > 8:
+            text = data[data_atom[0] + 8:data_atom[1]].decode(
+                "utf-8", "replace"
+            ).strip()
+            if text:
+                tags[names[kind]] = text
+    return tags
+
+
+def read_audio_tags(path) -> dict:
+    """Etiquetas {artist, album} de un audio, si las tiene."""
+    target = Path(path)
+    try:
+        if target.suffix.lower() == ".mp3":
+            return _read_id3_tags(target)
+        if target.suffix.lower() == ".m4a":
+            return _read_m4a_tags(target)
+    except Exception:
+        pass
+    return {}
+
+
+def reorganize_folder(folder, mode: str) -> tuple[int, int]:
+    """
+    Mueve los audios que ya están en la carpeta a la estructura del
+    modo elegido según sus etiquetas. Devuelve (movidos, sin mover).
+    En modo playlist no se toca nada: un archivo suelto no guarda de
+    qué playlist vino.
+    """
+    base = Path(folder).expanduser()
+    mode = normalize_organize_mode(mode)
+    if mode in ("none", "playlist") or not base.is_dir():
+        return (0, 0)
+    moved = skipped = 0
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        tags = read_audio_tags(path)
+        target = _organize_target_dir(
+            base, mode, tags.get("artist", ""), tags.get("album", ""), ""
+        )
+        if target is None or path.parent == target:
+            skipped += 1
+            continue
+        try:
+            dest = _move_no_overwrite(path, target)
+            if dest != path:
+                moved += 1
+            else:
+                skipped += 1
+        except OSError:
+            skipped += 1
+    return (moved, skipped)
+
+
 def load_recent_playlists() -> list[dict]:
     """Playlists recientes guardadas: [{name, url}], máx. 5."""
     value = _load_settings().get("recent_playlists")
@@ -838,6 +1128,13 @@ def get_output_dir() -> Path:
         if fallback != saved:
             save_output_dir(fallback)
         return fallback
+    if is_android() and saved == _android_internal_dir():
+        # Estaba en la carpeta interna (el refugio sin permisos): si
+        # la pública ya acepta escritura, se sube a ella sola.
+        public = _android_public_music_dir()
+        if _is_writable_dir(public):
+            save_output_dir(public)
+            return public
     return saved
 
 
@@ -1336,6 +1633,15 @@ def download(
         for file_path in collected_files:
             if file_path.lower().endswith(".mp3"):
                 _apply_loudnorm(file_path, resolved_ffmpeg, loudnorm_bitrate)
+
+    # Organización en subcarpetas (ajuste con memoria): se mueven las
+    # descargas nuevas a su sitio según los metadatos. En modo USB no
+    # se toca nada: el coche manda su propia estructura plana.
+    organize_mode = load_organize_mode()
+    if organize_mode != "none" and usb_letter is None and collected_files:
+        collected_files = _organize_downloaded(
+            collected_files, info, out_dir, organize_mode, download_playlist
+        )
 
     if on_progress is not None:
         if convert_to_mp3:
