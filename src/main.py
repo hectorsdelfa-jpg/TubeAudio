@@ -102,6 +102,7 @@ def _build_ui(page: ft.Page) -> None:
         UpdateError,
         can_self_update,
         check_for_update,
+        cleanup_update_cache,
         download_and_apply_update,
     )
 
@@ -591,12 +592,23 @@ def _build_ui(page: ft.Page) -> None:
     update_version_text = ft.Text("")
     update_progress = ft.ProgressBar(value=0, visible=False)
     update_progress_text = ft.Text("", visible=False)
+    update_android_note = ft.Text(
+        "La descarga se hace con el navegador: cuando termines de "
+        "instalar, puedes borrar el APK anterior de tu carpeta "
+        "Descargas para que no se acumulen.",
+        size=12, italic=True, visible=is_android(),
+    )
     later_button = ft.TextButton("Más tarde")
     now_button = ft.ElevatedButton("Actualizar ahora")
     update_dialog = ft.AlertDialog(
         title=ft.Text("Actualización disponible"),
         content=ft.Column(
-            [update_version_text, update_progress, update_progress_text],
+            [
+                update_version_text,
+                update_progress,
+                update_progress_text,
+                update_android_note,
+            ],
             tight=True,
         ),
         actions=[later_button, now_button],
@@ -723,6 +735,9 @@ def _build_ui(page: ft.Page) -> None:
 
     def run_update_check(manual: bool) -> None:
         def worker() -> None:
+            if is_android():
+                # Sin basura de actualizaciones pasadas en la caché.
+                cleanup_update_cache()
             try:
                 info = check_for_update()
             except Exception:
