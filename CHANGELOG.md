@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.5] - 2026-12-28
+
+### Added
+- Organización automática en subcarpetas (todas las plataformas): selector persistente en «Opciones» («Organizar archivos en carpetas»: sin subcarpetas, por playlist, por artista o por artista/álbum). Las descargas nuevas se archivan solas según los metadatos de yt-dlp (nombres saneados con sanitize_filename y «Desconocido» si falta el artista o el álbum), y el botón «Reorganizar carpeta ahora» recoloca los audios que ya están en la carpeta leyendo sus etiquetas (ID3 en MP3, átomos de iTunes en M4A), sin sobrescribir nunca. En modo USB/coche no se organiza nada: manda su estructura plana.
+
+### Changed
+- Android: la carpeta por defecto vuelve a ser la pública Música/TubeAudio cuando se puede escribir en ella. El manifiesto del APK declara MANAGE_EXTERNAL_STORAGE, READ_MEDIA_AUDIO y WRITE_EXTERNAL_STORAGE mediante la tabla tool.flet.android.permission de Flet 0.28.3 (sustituye a las antiguas claves permission.internet/storage). Con «Acceso a todos los archivos» activado en Ajustes, la música va a la carpeta pública y aparece en el reproductor; sin el permiso, la app usa su carpeta interna, avisa al arrancar de cómo activarlo y se pasa sola a la pública en cuanto el permiso aparece. Los errores de permisos al descargar incluyen esa ruta de Ajustes en el aviso.
+
 ## [1.6.4] - 2026-12-28
 
 ### Added
