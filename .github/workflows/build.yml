@@ -167,6 +167,25 @@ jobs:
         run: rm -f src/usb_formatter.py
       - name: Build APK with Flet
         run: flet build apk -v
+      - name: Sign APK with the fixed release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Sin ANDROID_KEYSTORE_BASE64: el APK queda con la firma temporal de la maquina."
+            exit 0
+          fi
+          KS="$RUNNER_TEMP/tubeaudio-release.jks"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS"
+          APK="$(ls build/apk/*.apk | head -n 1)"
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" sign --ks "$KS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --ks-key-alias "$ANDROID_KEY_ALIAS" --key-pass env:ANDROID_KEY_PASSWORD "$APK"
+          "$APKSIGNER" verify "$APK"
+          rm -f "$KS"
+          echo "APK firmado con el keystore fijo: $APK"
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
