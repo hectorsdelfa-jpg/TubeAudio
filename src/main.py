@@ -25,6 +25,7 @@ costaba saber dónde pegar el enlace y qué tocar):
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
@@ -78,13 +79,16 @@ def _build_ui(page: ft.Page) -> None:
         DEFAULT_ANDROID_QUALITY,
         DownloadError,
         append_history,
+        classify_media_url,
         classify_youtube_url,
         download,
+        export_backup,
         find_duplicate_groups,
         format_duration,
         format_size,
         get_output_dir,
         get_stream_url,
+        import_backup,
         is_android,
         is_android_internal_folder,
         library_stats,
@@ -247,6 +251,56 @@ def _build_ui(page: ft.Page) -> None:
         ),
         height=62 if android_ui else 50,
         on_click=run_paste,
+    )
+
+    # Detector de portapapeles (Bloque 5): si al abrir o volver
+    # a la app hay un enlace copiado, se ofrece usarlo con un toque.
+    clipboard_state: dict = {"url": "", "seen": ""}
+    clipboard_text = ft.Text("", size=12)
+    clipboard_banner = ft.Container(
+        content=ft.Row(
+            [
+                ft.Icon(ft.Icons.CONTENT_PASTE_GO, color=GREEN),
+                clipboard_text,
+                ft.TextButton("Usarlo"),
+                ft.IconButton(ft.Icons.CLOSE, icon_size=16),
+            ],
+            spacing=4,
+        ),
+        bgcolor=CARD_BG,
+        border=ft.border.all(1, GREEN),
+        border_radius=12,
+        padding=8,
+        visible=False,
+    )
+
+    def _check_clipboard() -> None:
+        try:
+            value = (page.get_clipboard() or "").strip()
+        except Exception:
+            return
+        if not value or value == clipboard_state["seen"]:
+            return
+        if not value.startswith(("http://", "https://")):
+            return
+        if value == (url_field.value or "").strip():
+            return
+        clipboard_state["seen"] = value
+        clipboard_state["url"] = value
+        shown = value if len(value) <= 57 else value[:57] + "…"
+        clipboard_text.value = f"Enlace copiado detectado: {shown}"
+        clipboard_banner.visible = True
+        page.update()
+
+    def _use_clipboard(_event=None) -> None:
+        url_field.value = clipboard_state["url"]
+        clipboard_banner.visible = False
+        page.update()
+
+    clipboard_banner.content.controls[2].on_click = _use_clipboard
+    clipboard_banner.content.controls[3].on_click = (
+        lambda _e: setattr(clipboard_banner, "visible", False)
+        or page.update()
     )
 
     # ------------------------------------------------------------------
@@ -771,9 +825,10 @@ def _build_ui(page: ft.Page) -> None:
             # cada uno; una línea que sea playlist entra como
             # playlist y las demás como canciones sueltas.
             for line in lines:
+                line_kind = classify_media_url(line)
                 enqueue_download(
                     line,
-                    classify_youtube_url(line) == "playlist",
+                    line_kind in ("youtube_playlist", "external"),
                     usb_drive=usb_letter,
                     download_range=download_range,
                 )
@@ -824,11 +879,15 @@ def _build_ui(page: ft.Page) -> None:
             )
             page.update()
             return
-        kind = classify_youtube_url(url)
-        if kind == "playlist":
+        kind = classify_media_url(url)
+        if kind == "youtube_playlist":
             start_download(True)
-        elif kind == "song_with_list":
+        elif kind == "youtube_song_with_list":
             page.open(playlist_dialog)
+        elif kind == "external":
+            # SoundCloud, Bandcamp y demás sitios de yt-dlp:
+            # que resuelva él si es pista o colección.
+            start_download(True)
         else:
             start_download(False)
 
@@ -846,6 +905,19 @@ def _build_ui(page: ft.Page) -> None:
     search_button = ft.ElevatedButton(
         "Buscar", icon=ft.Icons.SEARCH, height=50,
         on_click=lambda _e: run_search(),
+    )
+    # Filtro de duración del buscador (Bloque 5): fuera mixes
+    # de dos horas cuando buscas una canción.
+    search_duration_dropdown = ft.Dropdown(
+        label="Duración",
+        value="all",
+        width=230,
+        options=[
+            ft.dropdown.Option("all", "Todas"),
+            ft.dropdown.Option("short", "Cortas (menos de 5 min)"),
+            ft.dropdown.Option("medium", "Medias (5 a 10 min)"),
+            ft.dropdown.Option("long", "Largas (más de 10 min)"),
+        ],
     )
     search_status = ft.Text("", size=13)
     search_results_column = ft.Column([], spacing=8)
@@ -909,7 +981,22 @@ def _build_ui(page: ft.Page) -> None:
 
         def worker() -> None:
             try:
-                results = search_videos(query)
+                results = search_videos(query, limit=10)
+                mode = search_duration_dropdown.value or "all"
+                if mode != "all":
+                    def _duration_ok(item) -> bool:
+                        seconds = item.get("duration")
+                        if not seconds:
+                            return False
+                        if mode == "short":
+                            return seconds < 300
+                        if mode == "medium":
+                            return 300 <= seconds <= 600
+                        return seconds > 600
+
+                    results = [
+                        r for r in results if _duration_ok(r)
+                    ]
                 search_results_column.controls = [
                     _search_result_row(item) for item in results
                 ]
@@ -1402,6 +1489,70 @@ def _build_ui(page: ft.Page) -> None:
         ),
     )
 
+    # Copia de seguridad (Bloque 5): exportar a la carpeta de
+    # música y restaurar desde un .json elegido.
+    backup_picker = ft.FilePicker()
+    page.overlay.append(backup_picker)
+
+    def _run_export_backup(_event=None) -> None:
+        def worker() -> None:
+            try:
+                target = (
+                    Path(state["folder"]) / "tubeaudio-copia.json"
+                )
+                target.write_text(
+                    json.dumps(
+                        export_backup(),
+                        ensure_ascii=False, indent=1,
+                    ),
+                    encoding="utf-8",
+                )
+                log(f"💾 Copia guardada: {target} (ajustes, "
+                    "recientes, favoritos, historial y lista de "
+                    "ya descargadas).")
+            except Exception as exc:
+                log(f"⚠️ No se pudo crear la copia: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_backup_picked(event) -> None:
+        files = [
+            f.path
+            for f in (getattr(event, "files", None) or [])
+            if getattr(f, "path", None)
+        ]
+        if not files:
+            return
+
+        def worker() -> None:
+            try:
+                data = json.loads(
+                    Path(files[0]).read_text(encoding="utf-8")
+                )
+                for warning in import_backup(data):
+                    log(f"⚠️ {warning}")
+                log("💾 Copia restaurada. Cierra y reabre la "
+                    "app para ver todos los cambios.")
+                refresh_recents()
+                refresh_library()
+                refresh_history()
+            except Exception as exc:
+                log(f"⚠️ No se pudo restaurar la copia: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    backup_picker.on_result = _on_backup_picked
+    export_backup_button = ft.ElevatedButton(
+        "Exportar copia", icon=ft.Icons.BACKUP,
+        on_click=_run_export_backup,
+    )
+    import_backup_button = ft.ElevatedButton(
+        "Restaurar copia", icon=ft.Icons.RESTORE,
+        on_click=lambda _e: backup_picker.pick_files(
+            allowed_extensions=["json"]
+        ),
+    )
+
     # Botón directo al permiso de archivos (solo Android, visible
     # cuando la música está en la carpeta interna): abre la
     # pantalla de «Acceso a todos los archivos» de la app.
@@ -1784,6 +1935,7 @@ def _build_ui(page: ft.Page) -> None:
                     ]
                 ),
                 ft.Row([search_field, search_button]),
+                ft.Row([search_duration_dropdown]),
                 search_status,
                 search_results_column,
             ],
@@ -2034,6 +2186,68 @@ def _build_ui(page: ft.Page) -> None:
         ],
     )
 
+    # Importar lista .txt (Bloque 5): enlaces o nombres de
+    # canciones, uno por línea, directos a la cola.
+    import_picker = ft.FilePicker()
+    page.overlay.append(import_picker)
+
+    def _on_import_picked(event) -> None:
+        files = [
+            f.path
+            for f in (getattr(event, "files", None) or [])
+            if getattr(f, "path", None)
+        ]
+        if not files:
+            return
+
+        def worker() -> None:
+            try:
+                lines = Path(files[0]).read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+            except OSError as exc:
+                log(f"⚠️ No se pudo leer el archivo: {exc}")
+                return
+            added = 0
+            searched = 0
+            for raw_line in lines:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(("http://", "https://")):
+                    kind = classify_media_url(line)
+                    enqueue_download(
+                        line,
+                        kind in ("youtube_playlist", "external"),
+                    )
+                    added += 1
+                else:
+                    try:
+                        found = search_videos(line, limit=1)
+                    except Exception:
+                        found = []
+                    if found:
+                        enqueue_download(
+                            found[0]["url"], False,
+                            title=found[0]["title"],
+                        )
+                        searched += 1
+                    else:
+                        log(f"⚠️ Sin resultados para: {line}")
+            log(f"📄 Importación terminada: {added} enlace(s) y "
+                f"{searched} canción(es) buscada(s) en la cola.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    import_picker.on_result = _on_import_picked
+    import_button = ft.TextButton(
+        "Importar lista .txt",
+        icon=ft.Icons.FILE_OPEN,
+        on_click=lambda _e: import_picker.pick_files(
+            allowed_extensions=["txt"]
+        ),
+    )
+
     queue_card_controls = [
         queue_summary,
         ft.Row([parallel_dropdown]),
@@ -2041,6 +2255,10 @@ def _build_ui(page: ft.Page) -> None:
              "puede bloquear antes. Con un USB conectado, la cola "
              "va de una en una."),
         ft.Row([pause_queue_button, clear_queue_button]),
+        ft.Row([import_button]),
+        hint("El .txt puede traer enlaces (YouTube, SoundCloud, "
+             "Bandcamp…) o nombres de canciones para buscarlos, "
+             "uno por línea."),
         queue_column,
     ]
     if not android_ui:
@@ -2904,6 +3122,13 @@ def _build_ui(page: ft.Page) -> None:
             hint("Limita lo que baja la app para no saturar el "
                  "Wi-Fi de casa. Se aplica a las descargas que "
                  "empiecen a partir de ahora."),
+            ft.Text("Copia de seguridad", size=14,
+                    weight=ft.FontWeight.BOLD),
+            ft.Row([export_backup_button, import_backup_button]),
+            hint("La copia guarda ajustes, playlists recientes, "
+                 "favoritos, historial y la lista de canciones "
+                 "ya descargadas. Se guarda como "
+                 "«tubeaudio-copia.json» en tu carpeta de música."),
         ]
     )
     if android_ui:
@@ -2946,6 +3171,7 @@ def _build_ui(page: ft.Page) -> None:
 
     music_controls = [
             search_card,
+            clipboard_banner,
             step_card(
                 1, ft.Icons.LINK, "Pega el enlace de YouTube",
                 [
@@ -3136,6 +3362,7 @@ def _build_ui(page: ft.Page) -> None:
             )
             if str(value).lower() == "resumed":
                 refresh_android_folder()
+                _check_clipboard()
 
         page.on_app_lifecycle_state_change = _on_lifecycle_change
         threading.Thread(
@@ -3172,6 +3399,10 @@ def _build_ui(page: ft.Page) -> None:
     # Biblioteca e historial iniciales (Bloque 3).
     refresh_library()
     refresh_history()
+
+    # Portapapeles al abrir (Bloque 5); en Android también se
+    # revisa al volver a la app (ver el ciclo de vida abajo).
+    _check_clipboard()
 
 
 def main(page: ft.Page) -> None:
