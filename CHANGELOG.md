@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.0.3] - 2026-12-30
+
+### Fixed
+- **Buscador de Álbumes / Playlists reescrito (por fin encuentra los discos)**: la búsqueda usaba un filtro de YouTube que la plataforma ignora (con `EgIQAQ`, y encima doblemente codificado), así que YouTube devolvía vídeos sueltos y la app los descartaba todos: de ahí el «Sin resultados» con discos conocidísimos. Ahora se usa el filtro de playlists correcto (`sp=EgIQAw`), verificado en vivo con «A Night at the Opera» de Queen y «Por si mañana no estoy» de Omar Courtz. El lector de resultados acepta las formas actuales de YouTube (entradas planas sin contador, IDs de playlist PL y álbumes oficiales de YouTube Music OLAK5uy_...), ordena primero lo oficial (álbumes OLAK, canales «- Topic» y el canal del propio artista) y manda al fondo las listas enanas. Si la búsqueda directa no trae nada, reintenta sola añadiendo «album» y «full album». Cuando YouTube no dice cuántas canciones tiene una lista, la tarjeta ya no la descarta ni inventa un 0: invita a pulsar «Ver canciones». Y si una búsqueda falla o devuelve cero, la Consola cuenta la URL consultada, cuántas entradas brutas llegaron y el error exacto: nada de fallos silenciosos.
+
+### Added
+- **Enlaces directos en la pestaña de Álbumes**: pegar un enlace de playlist o álbum de YouTube / YouTube Music abre directamente su vista previa.
+- **«Seleccionar todas / Ninguna»** en la vista previa de un álbum/playlist.
+
 ## [3.0.2] - 2026-12-30
 
 ### Fixed

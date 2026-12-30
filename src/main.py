@@ -210,6 +210,8 @@ def _build_ui(page: ft.Page) -> None:
         save_skip_downloaded,
         search_videos,
         search_collections,
+        get_playlist_title,
+        parse_playlist_link,
         sanitize_filename,
         fetch_collection_tracks,
         current_mode_label,
@@ -1201,7 +1203,7 @@ def _build_ui(page: ft.Page) -> None:
         search_field.hint_text = (
             "Escribe una canción o un artista…"
             if mode == "songs"
-            else "Escribe un álbum o una lista…"
+            else "Escribe un álbum o pega el enlace de una lista…"
         )
         search_results_column.controls = []
         search_status.value = ""
@@ -1219,11 +1221,28 @@ def _build_ui(page: ft.Page) -> None:
         label="Crear también una lista en el Reproductor",
         value=False,
     )
+    def _toggle_all_tracks(_e=None) -> None:
+        checks = collection_state.get("checks") or []
+        if not checks:
+            return
+        target = not all(
+            check.value for check, _t in checks
+        )
+        for check, _t in checks:
+            check.value = target
+        page.update()
+
+    collection_toggle_button = ft.TextButton(
+        "Seleccionar todas / Ninguna",
+        icon=ft.Icons.CHECKLIST,
+        on_click=_toggle_all_tracks,
+    )
     collection_dialog = ft.AlertDialog(
         title=ft.Text("Álbum"),
         content=ft.Container(
             content=ft.Column(
-                [collection_list, collection_folder_check,
+                [collection_toggle_button, collection_list,
+                 collection_folder_check,
                  collection_playlist_check],
                 tight=True, spacing=8,
             ),
@@ -1329,6 +1348,14 @@ def _build_ui(page: ft.Page) -> None:
                 f"{meta} · {item['count']} canciones"
                 if meta else f"{item['count']} canciones"
             )
+        else:
+            # YouTube no siempre expone el contador en la
+            # búsqueda plana: no se descarta ni se inventa un
+            # 0; se invita a ver la lista (v3.0.3).
+            meta = (
+                f"{meta} · Ver canciones para ver la lista"
+                if meta else "Ver canciones para ver la lista"
+            )
         return ft.Row(
             [
                 thumb,
@@ -1354,6 +1381,31 @@ def _build_ui(page: ft.Page) -> None:
             search_status.value = "Escribe algo para buscar."
             page.update()
             return
+        # Enlace directo de playlist/álbum pegado en esta
+        # pestaña (v3.0.3): se abre su vista previa sin pasar
+        # por la búsqueda.
+        link = parse_playlist_link(query)
+        if link:
+            search_status.value = "Abriendo la lista pegada…"
+            page.update()
+
+            def link_worker() -> None:
+                title, channel = get_playlist_title(link)
+                search_status.value = ""
+                _open_collection({
+                    "id": "",
+                    "title": title or "Lista pegada",
+                    "channel": channel,
+                    "count": None,
+                    "thumbnail": None,
+                    "url": link,
+                })
+                page.update()
+
+            threading.Thread(
+                target=link_worker, daemon=True
+            ).start()
+            return
         search_button.disabled = True
         search_status.value = "Buscando álbumes y listas…"
         search_results_column.controls = []
@@ -1361,7 +1413,9 @@ def _build_ui(page: ft.Page) -> None:
 
         def worker() -> None:
             try:
-                results = search_collections(query, limit=8)
+                results = search_collections(
+                    query, limit=8, log=log
+                )
                 search_results_column.controls = [
                     _collection_result_row(it) for it in results
                 ]

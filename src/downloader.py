@@ -1038,12 +1038,179 @@ def _entry_thumbnail(entry: dict):
     return thumb
 
 
-def search_collections(query: str, limit: int = 8) -> list[dict]:
+# Filtro oficial de YouTube «tipo: playlist» para la página
+# de resultados. OJO: con EgIQAQ (o con el parámetro doblemente
+# codificado %253D) YouTube IGNORA el filtro y devuelve vídeos
+# sueltos: esa fue la causa de que la pestaña de Álbumes no
+# encontrara nunca nada en la v3.0.1 (comprobado en vivo el
+# 2026-12-30: EgIQAw devuelve playlists de verdad; EgIQAQ,
+# solo vídeos).
+PLAYLIST_SEARCH_SP = "EgIQAw%3D%3D"
+
+_PLAYLIST_ID_PREFIXES = (
+    "OLAK", "PL", "RDCLAK", "RD", "UU", "LL", "FL", "OL",
+)
+
+
+def _looks_like_playlist_id(value) -> bool:
+    """¿Parece un ID de playlist/álbum y no uno de vídeo?
+
+    Los IDs de vídeo tienen siempre 11 caracteres; los de
+    playlist (PL..., OLAK5uy_..., RDCLAK..., RD...) son más
+    largos y empiezan por prefijos conocidos.
     """
-    Busca álbumes y playlists (v3.0.1) con búsqueda plana
-    (extract_flat): devuelve [{id, title, channel, count,
-    thumbnail, url}] usando el filtro de playlists de la
-    búsqueda de YouTube.
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if len(text) < 13 or len(text) == 11:
+        return False
+    return text.startswith(_PLAYLIST_ID_PREFIXES)
+
+
+def _playlist_id_from_url(url) -> str | None:
+    """Extrae el parámetro list= de una URL, si lo lleva."""
+    if not url:
+        return None
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        query = parse_qs(urlparse(str(url)).query)
+    except ValueError:
+        return None
+    values = query.get("list") or []
+    return values[0] if values else None
+
+
+def _collection_search_opts() -> dict:
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+    }
+
+
+def _parse_collection_entries(entries) -> list[dict]:
+    """
+    Convierte las entradas planas de la página de resultados
+    en colecciones [{id, title, channel, count, thumbnail,
+    url}].
+
+    YouTube en 2026 sirve las playlists de los resultados con
+    dos formas (playlistRenderer clásico y lockupViewModel
+    nuevo) y yt-dlp las normaliza a entradas con _type "url",
+    SIN playlist_count y con la URL playlist?list=...: se
+    acepta cualquier entrada cuyo ID huela a playlist (PL,
+    OLAK5uy_, RDCLAK, RD...) o cuya URL lleve list=, y la
+    falta de contador NUNCA descarta un resultado (la tarjeta
+    enseñará «Ver canciones»).
+    """
+    results: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_url = str(entry.get("url") or "")
+        raw_id = entry.get("id")
+        playlist_id = (
+            str(raw_id) if _looks_like_playlist_id(raw_id)
+            else _playlist_id_from_url(entry_url)
+        )
+        is_playlist = (
+            entry.get("_type") == "playlist"
+            or entry.get("playlist_count") is not None
+            or (playlist_id is not None and "list=" in entry_url)
+            or _looks_like_playlist_id(raw_id)
+        )
+        if not playlist_id or not is_playlist:
+            continue
+        if playlist_id in seen:
+            continue
+        title = (entry.get("title") or "").strip()
+        if not title or title in (
+            "[Private video]", "[Deleted video]"
+        ):
+            continue
+        seen.add(playlist_id)
+        count = entry.get("playlist_count")
+        results.append({
+            "id": playlist_id,
+            "title": title,
+            "channel": (
+                entry.get("channel")
+                or entry.get("uploader") or ""
+            ),
+            "count": (
+                count if isinstance(count, int) else None
+            ),
+            "thumbnail": _entry_thumbnail(entry),
+            "url": (
+                "https://www.youtube.com/playlist?list="
+                + playlist_id
+            ),
+        })
+    return results
+
+
+def _rank_collections(
+    items: list[dict], query: str
+) -> list[dict]:
+    """
+    Ordena las colecciones: primero los álbumes oficiales
+    (OLAK5uy_ de YouTube Music, canales «- Topic» y el canal
+    del propio artista), las coincidencias fuertes con la
+    búsqueda y, al fondo, las listas con menos de 3 canciones
+    cuando el contador se conoce.
+    """
+    tokens = [
+        t for t in re.findall(r"\w+", (query or "").lower())
+        if len(t) > 2
+    ]
+
+    def score(item: dict) -> float:
+        points = 0.0
+        pid = str(item.get("id") or "")
+        if pid.startswith("OLAK"):
+            points += 6.0
+        channel = str(item.get("channel") or "").lower()
+        if channel.endswith("- topic") or " topic" in channel:
+            points += 4.0
+        title = str(item.get("title") or "").lower()
+        hits = sum(1 for t in tokens if t in title)
+        points += 1.5 * hits
+        if tokens and all(t in title for t in tokens[:3]):
+            points += 2.0
+        # El canal del artista buscado (p. ej. «Omar Courtz»)
+        # es señal fuerte de álbum oficial.
+        channel_hits = sum(1 for t in tokens if t in channel)
+        if channel_hits:
+            points += 1.5 * channel_hits
+        if "full album" in title or "(album)" in title:
+            points += 1.0
+        count = item.get("count")
+        if isinstance(count, int):
+            if count >= 8:
+                points += 2.0
+            elif count >= 3:
+                points += 1.0
+            else:
+                points -= 3.0
+        return points
+
+    return sorted(items, key=score, reverse=True)
+
+
+def search_collections(
+    query: str, limit: int = 8, log=None
+) -> list[dict]:
+    """
+    Busca álbumes oficiales y playlists (v3.0.3) en la página
+    de resultados de YouTube con el filtro de playlists
+    (sp=EgIQAw) y extracción plana. Si la búsqueda directa no
+    devuelve ninguna colección válida, reintenta añadiendo
+    «album» y «full album». Todo lo que pasa (URL consultada,
+    entradas brutas, errores exactos) se cuenta por `log` si
+    se pasa: nada de fallos silenciosos.
     """
     text = (query or "").strip()
     if not text:
@@ -1056,49 +1223,80 @@ def search_collections(query: str, limit: int = 8) -> list[dict]:
         ) from exc
     from urllib.parse import quote_plus
 
-    url = (
-        "https://www.youtube.com/results?search_query="
-        + quote_plus(text)
-        + "&sp=EgIQAQ%253D%253D"
-    )
+    attempts = [text]
+    if "album" not in text.lower():
+        attempts.append(text + " album")
+        attempts.append(text + " full album")
+    raw_total = 0
+    last_error: Exception | None = None
+    for attempt in attempts:
+        url = (
+            "https://www.youtube.com/results?search_query="
+            + quote_plus(attempt)
+            + "&sp=" + PLAYLIST_SEARCH_SP
+        )
+        try:
+            with yt_dlp.YoutubeDL(
+                _collection_search_opts()
+            ) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as exc:
+            last_error = exc
+            if log:
+                log(
+                    f"🔎 Álbumes: el intento «{attempt}» falló. "
+                    f"URL: {url}. Error exacto: {exc}"
+                )
+            continue
+        entries = (info or {}).get("entries") or []
+        raw_total += len(entries)
+        items = _parse_collection_entries(entries)
+        if items:
+            ranked = _rank_collections(items, text)
+            if log and attempt != text:
+                log(
+                    f"🔎 Álbumes: «{text}» salió con el "
+                    f"reintento «{attempt}»: {len(ranked)} "
+                    "colecciones."
+                )
+            return ranked[:limit]
+        if log:
+            log(
+                f"🔎 Álbumes: «{attempt}» devolvió "
+                f"{len(entries)} entradas brutas y 0 "
+                f"colecciones válidas. URL: {url}"
+            )
+    if log:
+        log(
+            f"🔎 Álbumes: sin resultados para «{text}» tras "
+            f"{len(attempts)} intentos. Entradas brutas "
+            f"totales: {raw_total}."
+            + (
+                f" Último error: {last_error}"
+                if last_error else ""
+            )
+        )
+    return []
+
+
+def get_playlist_title(collection_url: str) -> tuple[str, str]:
+    """(título, canal) de una playlist por su URL (plano)."""
+    try:
+        import yt_dlp
+    except ImportError:
+        return "", ""
     try:
         with yt_dlp.YoutubeDL(_flat_search_opts()) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as exc:
-        raise DownloadError(f"La búsqueda falló: {exc}") from exc
-    results: list[dict] = []
-    for entry in (info or {}).get("entries") or []:
-        if not isinstance(entry, dict):
-            continue
-        count = entry.get("playlist_count")
-        is_playlist = (
-            entry.get("_type") == "playlist"
-            or count is not None
-        )
-        entry_url = entry.get("url") or ""
-        if not is_playlist and "list=" not in str(entry_url):
-            continue
-        playlist_id = entry.get("id")
-        if not entry_url and playlist_id:
-            entry_url = (
-                "https://www.youtube.com/playlist?list="
-                + str(playlist_id)
+            info = ydl.extract_info(
+                collection_url, download=False
             )
-        if not entry_url:
-            continue
-        results.append({
-            "id": str(playlist_id or ""),
-            "title": entry.get("title") or "Sin título",
-            "channel": (
-                entry.get("uploader") or entry.get("channel") or ""
-            ),
-            "count": count,
-            "thumbnail": _entry_thumbnail(entry),
-            "url": entry_url,
-        })
-        if len(results) >= limit:
-            break
-    return results
+    except Exception:
+        return "", ""
+    info = info or {}
+    return (
+        str(info.get("title") or ""),
+        str(info.get("channel") or info.get("uploader") or ""),
+    )
 
 
 def fetch_collection_tracks(
@@ -1115,9 +1313,19 @@ def fetch_collection_tracks(
         raise DownloadError(
             "Falta la dependencia yt-dlp."
         ) from exc
+    playlist_id = _playlist_id_from_url(
+        collection_url
+    ) or (
+        collection_url
+        if _looks_like_playlist_id(collection_url) else None
+    )
+    target = (
+        "https://www.youtube.com/playlist?list=" + playlist_id
+        if playlist_id else collection_url
+    )
     try:
         with yt_dlp.YoutubeDL(_flat_search_opts()) as ydl:
-            info = ydl.extract_info(collection_url, download=False)
+            info = ydl.extract_info(target, download=False)
     except Exception as exc:
         raise DownloadError(
             f"No se pudo abrir la lista: {exc}"
@@ -3749,3 +3957,24 @@ def run_diagnostics(output_dir=None) -> dict:
         result["disk_free_bytes"] = None
     result["android"] = is_android()
     return result
+
+
+def parse_playlist_link(text: str) -> str | None:
+    """
+    Si el texto es un enlace directo de playlist/álbum de
+    YouTube o YouTube Music (youtube.com/playlist?list=...,
+    music.youtube.com/playlist?list=... o un enlace con
+    list=), devuelve su URL canónica de playlist; si no, None.
+    """
+    value = (text or "").strip()
+    if not value or "list=" not in value:
+        return None
+    if not any(
+        host in value
+        for host in ("youtube.com", "youtu.be", "youtube-nocookie.com")
+    ):
+        return None
+    playlist_id = _playlist_id_from_url(value)
+    if not playlist_id:
+        return None
+    return "https://www.youtube.com/playlist?list=" + playlist_id
