@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.0.5] - 2026-12-30
+
+### Fixed
+- **HTTP Error 403: Forbidden que agotaba todos los intentos**: tras un 403, los reintentos con otros clientes reutilizaban la caché de firmas de yt-dlp, que puede ser justo lo que YouTube está rechazando. Ahora, tras un 403, los siguientes intentos van **sin caché de firmas** y con una pausa de 2 segundos antes de cambiar de método.
+- **Respaldo por otra versión (solo álbumes y playlists)**: si una pista concreta agota todos los clientes y formatos con 403 o con «Requested format is not available», la app busca automáticamente otra subida del mismo tema (título + artista), salta la subida que acaba de fallar y descarga la alternativa, avisando en la Consola («🔁 Reintentando con otra versión de la canción»). La pista ya no muere por culpa de una sola subida bloqueada.
+
+### Notes
+- El motor de descargas (yt-dlp) queda con la última versión estable disponible (2026.12.12) como mínimo obligatorio: como es un mínimo y no una versión clavada, cada compilación nueva instala automáticamente la más reciente que exista en ese momento.
+
 ## [3.0.4] - 2026-12-30
 
 ### Fixed

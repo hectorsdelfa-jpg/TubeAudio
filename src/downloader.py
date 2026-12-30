@@ -3032,6 +3032,7 @@ def download(
         #   y con cada cliente se repite la cadena de formatos.
         # - Cualquier otro error se propaga al primer intento.
         last_exc: Exception | None = None
+        cache_poisoned = False
         for clients in [None, *PLAYER_CLIENT_FALLBACKS]:
             attempt_opts = run_opts
             if clients:
@@ -3039,6 +3040,13 @@ def download(
                 attempt_opts["extractor_args"] = {
                     "youtube": {"player_client": clients}
                 }
+                if cache_poisoned:
+                    # Tras un 403 la caché de firmas de yt-dlp
+                    # puede estar podrida (v3.0.5): el reintento
+                    # va sin caché y con una pequeña pausa
+                    # antes de rotar de cliente.
+                    attempt_opts["cachedir"] = False
+                    time.sleep(2)
                 if on_progress is not None:
                     on_progress(
                         "processing", None,
@@ -3064,11 +3072,56 @@ def download(
                     if _is_format_error(exc):
                         continue  # formato siguiente, mismo cliente
                     if _is_block_error(exc):
+                        cache_poisoned = "403" in str(exc)
                         break  # cliente siguiente
                     raise
         raise last_exc if last_exc is not None else DownloadError(
             "Descarga fallida."
         )
+
+    def _try_alternative_version(entry: dict, base_opts: dict) -> bool:
+        """
+        Respaldo por búsqueda alternativa (v3.0.5): la pista
+        agotó clientes y formatos (403 o formato no
+        disponible), así que se busca otra subida del mismo
+        tema (título + artista, ytsearch) y se descarga esa,
+        avisando en la Consola. Solo se usa en el modo por
+        canciones de álbumes/playlists.
+        """
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            return False
+        artist = str(
+            entry.get("channel") or entry.get("uploader") or ""
+        ).strip()
+        failed_id = str(entry.get("id") or "")
+        if on_progress is not None:
+            on_progress(
+                "processing", None,
+                "🔁 Reintentando con otra versión de la "
+                f"canción: {title}…",
+            )
+        try:
+            candidates = search_videos(
+                f"{title} {artist}".strip(), limit=3
+            )
+        except Exception:
+            return False
+        for cand in candidates:
+            cand_url = str(cand.get("url") or "")
+            if not cand_url:
+                continue
+            cand_id = _video_id_from_watch_url(cand_url)
+            if failed_id and cand_id == failed_id:
+                continue  # la misma subida que acaba de fallar
+            alt_opts = dict(base_opts)
+            alt_opts.pop("playlist_items", None)
+            try:
+                _run_with_fallback(alt_opts, cand_url)
+                return True
+            except Exception:
+                continue
+        return False
 
     failures: list[dict] = []
     info = None
@@ -3124,27 +3177,39 @@ def download(
                         raise DownloadError(
                             ANDROID_WRITE_ERROR_MESSAGE
                         ) from exc
-                    entry_url = str(entry.get("url") or "")
-                    if not entry_url and entry.get("id") \
-                            and is_youtube_url(clean_url):
-                        entry_url = (
-                            "https://www.youtube.com/watch?v="
-                            f"{entry['id']}"
-                        )
-                    if not entry_url:
-                        entry_url = str(
-                            entry.get("webpage_url") or clean_url
-                        )
-                    failures.append({
-                        "title": entry_title,
-                        "url": entry_url,
-                        "error": str(exc),
-                    })
-                    if on_progress is not None:
-                        on_progress(
-                            "processing", None,
-                            f"⚠️ Falló «{entry_title}»: {exc}",
-                        )
+                    # Respaldo por otra versión (v3.0.5): con
+                    # 403 o sin el formato pedido, antes de
+                    # darla por fallida se busca otra subida
+                    # del mismo tema y se descarga esa.
+                    rescued = (
+                        (_is_block_error(exc)
+                         or _is_format_error(exc))
+                        and _try_alternative_version(
+                            entry, entry_opts)
+                    )
+                    if not rescued:
+                        entry_url = str(entry.get("url") or "")
+                        if not entry_url and entry.get("id") \
+                                and is_youtube_url(clean_url):
+                            entry_url = (
+                                "https://www.youtube.com/watch?v="
+                                f"{entry['id']}"
+                            )
+                        if not entry_url:
+                            entry_url = str(
+                                entry.get("webpage_url")
+                                or clean_url
+                            )
+                        failures.append({
+                            "title": entry_title,
+                            "url": entry_url,
+                            "error": str(exc),
+                        })
+                        if on_progress is not None:
+                            on_progress(
+                                "processing", None,
+                                f"⚠️ Falló «{entry_title}»: {exc}",
+                            )
                 if index < total:
                     time.sleep(random.uniform(1.0, 3.0))
             info = {
@@ -4018,3 +4083,14 @@ def parse_playlist_link(text: str) -> str | None:
     if not playlist_id:
         return None
     return "https://www.youtube.com/playlist?list=" + playlist_id
+
+
+def _video_id_from_watch_url(url: str) -> str:
+    """El parámetro v= de una URL de vídeo (o cadena vacía)."""
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        values = parse_qs(urlparse(str(url)).query).get("v") or []
+    except ValueError:
+        return ""
+    return values[0] if values else ""
