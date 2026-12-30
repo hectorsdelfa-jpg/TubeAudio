@@ -29,7 +29,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "3.0.3"
+VERSION = "3.0.4"
 REPO = "hectorsdelfa-jpg/TubeAudio"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 

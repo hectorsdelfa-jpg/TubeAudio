@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.4] - 2026-12-30
+
+### Fixed
+- **«Requested format is not available» al descargar canciones sueltas de un álbum**: algunas pistas (Topic o con formatos limitados según el cliente que responda) no ofrecen el formato pedido y la descarga moría, y el método de respaldo volvía a pedir el mismo formato estricto. Ahora la descarga tiene una escalera de respaldo por capas: si salta ese error, se reintenta con el mismo cliente relajando el formato (`bestaudio*/best*` y por último `best` sin restricciones; ffmpeg convierte después al formato elegido, así que el contenedor de origen da igual), y si YouTube bloquea o no devuelve formatos, se rota el cliente de reproducción (android/web, ios/mweb, tv_embedded) repitiendo la cadena de formatos con cada uno. La Consola avisa de cada cambio de método. Y como ya pasaba con las listas, una pista que agota todos los intentos no frena el álbum: queda registrada como fallida con su error exacto y el resto sigue (con su botón de «Reintentar solo fallidas»).
+
 ## [3.0.3] - 2026-12-30
 
 ### Fixed

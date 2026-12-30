@@ -157,6 +157,24 @@ def _is_block_error(exc: BaseException) -> bool:
     return any(marker in message for marker in _BLOCK_MARKERS)
 
 
+# Cadena de formatos de respaldo (v3.0.4): algunas pistas
+# (Topic, con restricción de firma o según el cliente que
+# responda) no ofrecen el formato pedido y yt-dlp corta con
+# «Requested format is not available». Como ffmpeg convierte
+# después a MP3/M4A/FLAC, el contenedor de origen da igual:
+# se reintenta relajando el formato antes de dar la canción
+# por perdida.
+FORMAT_RELAX_CHAIN: tuple[str, ...] = ("bestaudio*/best*", "best")
+
+_FORMAT_ERROR_MARKERS = ("requested format is not available",)
+
+
+def _is_format_error(exc: BaseException) -> bool:
+    """True si yt-dlp no encontró el formato pedido."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _FORMAT_ERROR_MARKERS)
+
+
 # ---------------------------------------------------------------------------
 # Utilidades de entorno
 # ---------------------------------------------------------------------------
@@ -3003,9 +3021,16 @@ def download(
             return ydl.extract_info(target_url, download=True)
 
     def _run_with_fallback(run_opts: dict, target_url: str):
-        # Ante un bloqueo de YouTube (bot, 403, 429) se reintenta con
-        # los clientes de reproducción alternativos, en orden. Un
-        # error que no es de bloqueo se propaga al primer intento.
+        # Red de seguridad por capas:
+        # - Error de formato («Requested format is not
+        #   available», v3.0.4): se reintenta con el MISMO
+        #   cliente relajando el formato (FORMAT_RELAX_CHAIN);
+        #   el segundo método ya no vuelve a pedir el formato
+        #   estricto que acaba de fallar.
+        # - Bloqueo de YouTube (bot, 403, 429): se rota el
+        #   cliente de reproducción (PLAYER_CLIENT_FALLBACKS)
+        #   y con cada cliente se repite la cadena de formatos.
+        # - Cualquier otro error se propaga al primer intento.
         last_exc: Exception | None = None
         for clients in [None, *PLAYER_CLIENT_FALLBACKS]:
             attempt_opts = run_opts
@@ -3020,11 +3045,26 @@ def download(
                         "YouTube ha bloqueado el intento; "
                         "probando otro método…",
                     )
-            try:
-                return _run_once(attempt_opts, target_url)
-            except Exception as exc:
-                last_exc = exc
-                if not _is_block_error(exc):
+            for fmt in [None, *FORMAT_RELAX_CHAIN]:
+                opts = attempt_opts
+                if fmt is not None:
+                    opts = dict(attempt_opts)
+                    opts["format"] = fmt
+                    if on_progress is not None:
+                        on_progress(
+                            "processing", None,
+                            "Esa pista no ofrece el formato "
+                            "pedido; probando uno más "
+                            "flexible…",
+                        )
+                try:
+                    return _run_once(opts, target_url)
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_format_error(exc):
+                        continue  # formato siguiente, mismo cliente
+                    if _is_block_error(exc):
+                        break  # cliente siguiente
                     raise
         raise last_exc if last_exc is not None else DownloadError(
             "Descarga fallida."
