@@ -922,9 +922,13 @@ def search_videos(query: str, limit: int = 5) -> list[dict]:
         "extract_flat": True,
         "noplaylist": True,
     }
+    # Se piden más candidatos de los que se enseñan para poder
+    # ordenar por relevancia (v3.0.1): la pista oficial primero,
+    # no el primer directo de tres horas que pase.
+    fetch = max(limit * 3, limit)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{text}", download=False)
+            info = ydl.extract_info(f"ytsearch{fetch}:{text}", download=False)
     except Exception as exc:
         raise DownloadError(f"La búsqueda falló: {exc}") from exc
     results: list[dict] = []
@@ -952,7 +956,214 @@ def search_videos(query: str, limit: int = 5) -> list[dict]:
                 "url": video_url,
             }
         )
+    return rank_song_results(results, text)[:limit]
+
+
+def _normalize_text(value) -> str:
+    """Minúsculas y sin acentos, para comparar títulos."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(text.lower().split())
+
+
+_LIVE_MARKERS = (
+    "en vivo", "en directo", "live", "concierto", "concert",
+    "festival", "sessions en directo",
+)
+
+
+def rank_song_results(results: list[dict], query: str) -> list[dict]:
+    """
+    Ordena resultados de canciones (v3.0.1): primero las
+    coincidencias de verdad (título/artista, audio oficial,
+    duración de canción) y al fondo la basura típica (directos
+    de horas, shorts, conciertos) salvo que la búsqueda los
+    pida expresamente.
+    """
+    query_norm = _normalize_text(query)
+    tokens = [t for t in query_norm.split() if len(t) >= 3]
+    wants_live = any(m in query_norm for m in _LIVE_MARKERS)
+
+    def score(item: dict) -> float:
+        title = _normalize_text(item.get("title"))
+        channel = _normalize_text(item.get("channel"))
+        points = 0.0
+        if query_norm and query_norm in title:
+            points += 6
+        for token in tokens:
+            if token in title:
+                points += 3
+            if token in channel:
+                points += 2
+        if channel.endswith("topic") or " - topic" in channel:
+            points += 5  # canal oficial de artista (audio)
+        if "official audio" in title or "audio oficial" in title:
+            points += 4
+        if "official video" in title or "video oficial" in title:
+            points += 1
+        duration = item.get("duration")
+        if isinstance(duration, (int, float)) and duration:
+            if 120 <= duration <= 600:
+                points += 2
+            elif duration < 45:
+                points -= 6  # pinta de Short
+            elif duration < 120:
+                points -= 1
+            elif duration > 900:
+                points -= 8  # directos / mixes de horas
+            else:
+                points -= 2
+        if "#shorts" in title or "shorts" in title.split():
+            points -= 6
+        if not wants_live and any(
+            m in title for m in _LIVE_MARKERS
+        ):
+            points -= 5
+        return points
+
+    return sorted(results, key=score, reverse=True)
+
+
+def _flat_search_opts() -> dict:
+    return {"quiet": True, "no_warnings": True, "extract_flat": True}
+
+
+def _entry_thumbnail(entry: dict):
+    thumbs = entry.get("thumbnails") or []
+    thumb = entry.get("thumbnail")
+    if not thumb and thumbs and isinstance(thumbs[-1], dict):
+        thumb = thumbs[-1].get("url")
+    return thumb
+
+
+def search_collections(query: str, limit: int = 8) -> list[dict]:
+    """
+    Busca álbumes y playlists (v3.0.1) con búsqueda plana
+    (extract_flat): devuelve [{id, title, channel, count,
+    thumbnail, url}] usando el filtro de playlists de la
+    búsqueda de YouTube.
+    """
+    text = (query or "").strip()
+    if not text:
+        raise DownloadError("Escribe algo para buscar.")
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise DownloadError(
+            "Falta la dependencia yt-dlp."
+        ) from exc
+    from urllib.parse import quote_plus
+
+    url = (
+        "https://www.youtube.com/results?search_query="
+        + quote_plus(text)
+        + "&sp=EgIQAQ%253D%253D"
+    )
+    try:
+        with yt_dlp.YoutubeDL(_flat_search_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise DownloadError(f"La búsqueda falló: {exc}") from exc
+    results: list[dict] = []
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        count = entry.get("playlist_count")
+        is_playlist = (
+            entry.get("_type") == "playlist"
+            or count is not None
+        )
+        entry_url = entry.get("url") or ""
+        if not is_playlist and "list=" not in str(entry_url):
+            continue
+        playlist_id = entry.get("id")
+        if not entry_url and playlist_id:
+            entry_url = (
+                "https://www.youtube.com/playlist?list="
+                + str(playlist_id)
+            )
+        if not entry_url:
+            continue
+        results.append({
+            "id": str(playlist_id or ""),
+            "title": entry.get("title") or "Sin título",
+            "channel": (
+                entry.get("uploader") or entry.get("channel") or ""
+            ),
+            "count": count,
+            "thumbnail": _entry_thumbnail(entry),
+            "url": entry_url,
+        })
+        if len(results) >= limit:
+            break
     return results
+
+
+def fetch_collection_tracks(
+    collection_url: str, limit: int = 100
+) -> list[dict]:
+    """
+    Lista las canciones de un álbum/playlist (búsqueda plana):
+    [{title, channel, duration, url}]. Salta los vídeos
+    borrados o privados.
+    """
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise DownloadError(
+            "Falta la dependencia yt-dlp."
+        ) from exc
+    try:
+        with yt_dlp.YoutubeDL(_flat_search_opts()) as ydl:
+            info = ydl.extract_info(collection_url, download=False)
+    except Exception as exc:
+        raise DownloadError(
+            f"No se pudo abrir la lista: {exc}"
+        ) from exc
+    tracks: list[dict] = []
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        title = entry.get("title") or ""
+        if title in ("[Private video]", "[Deleted video]"):
+            continue
+        video_id = entry.get("id")
+        track_url = entry.get("url") or (
+            f"https://www.youtube.com/watch?v={video_id}"
+            if video_id else None
+        )
+        if not track_url:
+            continue
+        tracks.append({
+            "title": title or "Sin título",
+            "channel": (
+                entry.get("uploader") or entry.get("channel") or ""
+            ),
+            "duration": entry.get("duration"),
+            "url": track_url,
+        })
+        if len(tracks) >= limit:
+            break
+    return tracks
+
+
+def current_mode_label() -> str:
+    """Etiqueta del modo de descarga según el formato guardado.
+
+    De fábrica (sin ajustes previos) la app sale en MP3, el
+    formato que leen todas las radios de coche: «Coche (MP3)».
+    """
+    fmt = load_audio_format()
+    if fmt == "mp3":
+        return "🚗 Coche (MP3)"
+    return {
+        "m4a": "M4A (audio original)",
+        "opus": "Opus",
+        "flac": "FLAC (sin pérdida)",
+        "wav": "WAV (sin pérdida)",
+    }.get(fmt, fmt)
 
 
 def open_output_folder(folder) -> bool:
@@ -1435,6 +1646,11 @@ def load_saved_queue() -> list[dict]:
                     item.get("usb"), str
                 ) else None,
                 "range": saved_range,
+                "subfolder": (
+                    item.get("subfolder")
+                    if isinstance(item.get("subfolder"), str)
+                    else None
+                ),
             })
     return result
 

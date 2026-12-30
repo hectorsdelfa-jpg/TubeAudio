@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.0.1] - 2026-12-30
+
+### Added
+- **Botón de Ayuda (?)** en la cabecera: guía paso a paso en palabras sencillas (bajar una canción, bajar un disco entero, escuchar sin internet, pasar la música a un USB para el coche y qué hacer si algo falla), sin tecnicismos.
+- **Buscador en 2 pestañas**: «Canciones» (canciones sueltas) y «Álbumes / Playlists» (discos y listas enteras con búsqueda plana). Las listas se abren en una vista previa con casillas por canción, botón grande «Descargar todo a la cola» y opciones de crear la carpeta del álbum y una lista en el Reproductor con sus canciones.
+
+### Changed
+- **Modo de fábrica «Coche (MP3)»**: en una instalación nueva la app ya sale en MP3 (el formato que leen todas las radios de coche) y la tarjeta de calidad muestra bien visible la etiqueta del modo activo («🚗 Coche (MP3)»).
+- **Resultados de canciones ordenados por relevancia**: primero las coincidencias de título/artista y el audio oficial; los directos de horas, los conciertos no pedidos y los vídeos ultracortos tipo Short quedan al fondo.
+
+### Fixed
+- **Playlists locales sin duplicados**: ya no se pueden crear ni renombrar dos listas con el mismo nombre; la app avisa con un mensaje claro. Crear o modificar una lista refresca la vista al instante (ya lo hacía; ahora también al crear la lista automática de un álbum).
+- **Actualizador de Windows, segunda vuelta**: además de todo lo de la 3.0.0 (cierre de procesos de la carpeta destino, registro en `%TEMP%\tubeaudio_update.log`, códigos de copia < 8 / ≥ 8, aviso en pantalla si falla y relanzado con carpeta de trabajo o explorer.exe), el ayudante ahora espera además a que el ejecutable de destino quede realmente libre (apertura en exclusiva, hasta 15 s) antes de copiar, que era el bloqueo que podía sobrevivir al cierre de procesos.
+
 ## [3.0.0] - 2026-12-28
 
 TubeAudio deja de ser «un descargador con reproductor» y pasa a ser una suite completa: el descargador profesional de siempre, el gestor/organizador/USB, y un reproductor de música completo estilo Spotify/SoundCloud en Windows, macOS y Android.

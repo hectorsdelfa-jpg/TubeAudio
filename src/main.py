@@ -209,6 +209,10 @@ def _build_ui(page: ft.Page) -> None:
         save_remove_non_music,
         save_skip_downloaded,
         search_videos,
+        search_collections,
+        sanitize_filename,
+        fetch_collection_tracks,
+        current_mode_label,
         load_history,
     )
     # Módulos del reproductor completo (v3.0.0): carátulas y
@@ -512,12 +516,22 @@ def _build_ui(page: ft.Page) -> None:
 
     def on_bitrate_change(_event) -> None:
         save_mp3_bitrate(bitrate_dropdown.value or "320")
+        refresh_format_rows()
         page.update()
+
+    mode_chip_holder: dict = {"text": None}
 
     def refresh_format_rows() -> None:
         fmt = state["audio_format"]
         bitrate_dropdown.visible = fmt == "mp3"
         quality_mode_dropdown.visible = fmt in ("m4a", "opus")
+        if mode_chip_holder["text"] is not None:
+            try:
+                mode_chip_holder["text"].value = (
+                    current_mode_label()
+                )
+            except Exception:
+                pass
 
     format_dropdown = ft.Dropdown(
         label="Formato",
@@ -553,6 +567,22 @@ def _build_ui(page: ft.Page) -> None:
             ft.dropdown.Option("save", "Ahorro de espacio"),
         ],
         on_change=on_quality_mode_change,
+    )
+    # Etiqueta del modo activo (v3.0.1): de fábrica la app sale
+    # en «Coche (MP3)», y aquí se ve de un vistazo.
+    mode_chip_text = ft.Text(
+        current_mode_label(), size=13,
+        weight=ft.FontWeight.BOLD,
+    )
+    mode_chip_holder["text"] = mode_chip_text
+    mode_chip = ft.Container(
+        content=ft.Row(
+            [ft.Icon(ft.Icons.DIRECTIONS_CAR, size=18),
+             mode_chip_text],
+            spacing=6, tight=True,
+        ),
+        bgcolor=CARD_BG, border=ft.border.all(1, GREEN),
+        border_radius=20, padding=ft.padding.symmetric(6, 12),
     )
     refresh_format_rows()
 
@@ -719,6 +749,7 @@ def _build_ui(page: ft.Page) -> None:
                 "url": it["url"],
                 "playlist": it["playlist"],
                 "usb": it["usb"],
+                "subfolder": it.get("subfolder"),
                 "range": (
                     list(it["range"]) if it.get("range") else None
                 ),
@@ -776,6 +807,31 @@ def _build_ui(page: ft.Page) -> None:
                 _play_done_sound()
             elif action == "folder":
                 open_output_folder(state["folder"])
+        # Playlists locales de álbum pedidas desde el buscador
+        # de Álbumes/Playlists (v3.0.1): se crean con lo que
+        # haya quedado en la carpeta del álbum.
+        pending_albums = queue_session.pop("album_playlists", [])
+        for pending in pending_albums:
+            try:
+                album_dir = Path(state["folder"])
+                if pending.get("subfolder"):
+                    album_dir = album_dir / pending["subfolder"]
+                paths = [
+                    e["path"] for e in scan_library(album_dir)
+                ]
+                if not paths:
+                    continue
+                real_name = library_store.unique_playlist_name(
+                    pending["name"]
+                )
+                created = library_store.create_playlist(real_name)
+                for path in paths:
+                    library_store.add_to_playlist(created["id"], path)
+                log(f"📋 Lista «{real_name}» creada en el "
+                    f"Reproductor con {len(paths)} canciones.")
+                _refresh_playlists_view()
+            except Exception:
+                pass
         # La biblioteca y el historial se ponen al día solos, y
         # la lista .m3u8 de la carpeta se regenera (Bloque 3).
         refresh_library()
@@ -797,9 +853,13 @@ def _build_ui(page: ft.Page) -> None:
         log(f"⬇️ Descargando: {label}")
         refresh_queue_ui()
         try:
+            out_dir = Path(state["folder"])
+            if item.get("subfolder"):
+                out_dir = out_dir / item["subfolder"]
+                out_dir.mkdir(parents=True, exist_ok=True)
             result = download(
                 url=item["url"],
-                output_dir=Path(state["folder"]),
+                output_dir=out_dir,
                 download_playlist=item["playlist"],
                 on_progress=on_progress,
                 android_quality=(
@@ -924,12 +984,13 @@ def _build_ui(page: ft.Page) -> None:
 
     def enqueue_download(url: str, download_playlist: bool,
                          usb_drive=None, title=None,
-                         download_range=None) -> None:
+                         download_range=None, subfolder=None) -> None:
         item = {
             "id": _queue_seq["next"],
             "url": url,
             "playlist": bool(download_playlist),
             "usb": usb_drive,
+            "subfolder": subfolder,
             "title": title or url,
             "status": "pending",
             "error": "",
@@ -1114,6 +1175,212 @@ def _build_ui(page: ft.Page) -> None:
     search_status = ft.Text("", size=13)
     search_results_column = ft.Column([], spacing=8)
 
+    # Buscador en 2 pestañas (v3.0.1): Canciones sueltas o
+    # Álbumes / Playlists enteros.
+    search_state = {"mode": "songs"}
+    search_mode_songs_button = ft.ElevatedButton(
+        "🎵 Canciones",
+        on_click=lambda _e: _set_search_mode("songs"),
+    )
+    search_mode_albums_button = ft.ElevatedButton(
+        "💿 Álbumes / Playlists",
+        on_click=lambda _e: _set_search_mode("albums"),
+    )
+    search_duration_row = ft.Row([search_duration_dropdown])
+
+    def _set_search_mode(mode: str) -> None:
+        search_state["mode"] = mode
+        active = ft.ButtonStyle(bgcolor=GREEN, color="#ffffff")
+        search_mode_songs_button.style = (
+            active if mode == "songs" else ft.ButtonStyle()
+        )
+        search_mode_albums_button.style = (
+            active if mode == "albums" else ft.ButtonStyle()
+        )
+        search_duration_row.visible = mode == "songs"
+        search_field.hint_text = (
+            "Escribe una canción o un artista…"
+            if mode == "songs"
+            else "Escribe un álbum o una lista…"
+        )
+        search_results_column.controls = []
+        search_status.value = ""
+        page.update()
+
+    # Vista previa de un álbum/playlist: canciones con
+    # casillas y descarga completa a la cola.
+    collection_state: dict = {"item": None, "checks": []}
+    collection_list = ft.ListView(spacing=4, height=300)
+    collection_folder_check = ft.Checkbox(
+        label="Crear una carpeta con el nombre del álbum",
+        value=True,
+    )
+    collection_playlist_check = ft.Checkbox(
+        label="Crear también una lista en el Reproductor",
+        value=False,
+    )
+    collection_dialog = ft.AlertDialog(
+        title=ft.Text("Álbum"),
+        content=ft.Container(
+            content=ft.Column(
+                [collection_list, collection_folder_check,
+                 collection_playlist_check],
+                tight=True, spacing=8,
+            ),
+            width=540,
+        ),
+        actions=[
+            ft.TextButton("Cancelar"),
+            ft.ElevatedButton("⬇ Descargar todo a la cola"),
+        ],
+    )
+    collection_dialog.actions[0].on_click = (
+        lambda _e: page.close(collection_dialog)
+    )
+    collection_dialog.actions[1].on_click = (
+        lambda _e: _confirm_collection_download()
+    )
+
+    def _open_collection(item: dict) -> None:
+        collection_state["item"] = item
+        collection_state["checks"] = []
+        collection_dialog.title = ft.Text(f"💿 {item['title']}")
+        collection_list.controls = [
+            ft.Text("Cargando las canciones…")
+        ]
+        page.open(collection_dialog)
+
+        def worker() -> None:
+            try:
+                tracks = fetch_collection_tracks(item["url"])
+            except DownloadError as exc:
+                collection_list.controls = [
+                    ft.Text(f"⚠️ {exc}")
+                ]
+                page.update()
+                return
+            rows = []
+            checks = []
+            for track in tracks:
+                check = ft.Checkbox(value=True)
+                checks.append((check, track))
+                dur = format_duration(track.get("duration"))
+                label = track["title"] + (
+                    f" · {dur}" if dur else ""
+                )
+                rows.append(ft.Row(
+                    [check,
+                     ft.Text(label, size=13, expand=True)],
+                    spacing=4,
+                ))
+            collection_state["checks"] = checks
+            collection_list.controls = rows or [
+                ft.Text("Esta lista no tiene canciones "
+                        "disponibles.")
+            ]
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_collection_download() -> None:
+        item = collection_state.get("item") or {}
+        selected = [
+            track for (check, track)
+            in collection_state.get("checks", []) if check.value
+        ]
+        page.close(collection_dialog)
+        if not selected:
+            log("⚠️ No marcaste ninguna canción del álbum.")
+            return
+        subfolder = None
+        if collection_folder_check.value:
+            subfolder = (
+                sanitize_filename(item.get("title") or "Álbum")
+                or "Álbum"
+            )
+        for track in selected:
+            enqueue_download(
+                track["url"], False, title=track["title"],
+                subfolder=subfolder,
+            )
+        if collection_playlist_check.value:
+            queue_session.setdefault("album_playlists", []).append({
+                "name": item.get("title") or "Álbum",
+                "subfolder": subfolder,
+            })
+        log(f"💿 {len(selected)} canciones de "
+            f"«{item.get('title')}» añadidas a la cola.")
+
+    def _collection_result_row(item: dict) -> ft.Row:
+        if item.get("thumbnail"):
+            thumb = ft.Image(
+                src=item["thumbnail"], width=72, height=54,
+                fit=ft.ImageFit.COVER, border_radius=8,
+            )
+        else:
+            thumb = ft.Container(
+                content=ft.Icon(ft.Icons.ALBUM, size=28),
+                width=72, height=54, bgcolor=CARD_BG,
+                border_radius=8, alignment=ft.alignment.center,
+            )
+        meta = item.get("channel") or ""
+        if item.get("count"):
+            meta = (
+                f"{meta} · {item['count']} canciones"
+                if meta else f"{item['count']} canciones"
+            )
+        return ft.Row(
+            [
+                thumb,
+                ft.Column(
+                    [
+                        ft.Text(item["title"], size=14,
+                                weight=ft.FontWeight.BOLD),
+                        ft.Text(meta, size=12),
+                    ],
+                    spacing=2, expand=True,
+                ),
+                ft.ElevatedButton(
+                    "Ver canciones", icon=ft.Icons.LIST,
+                    on_click=lambda _e, it=dict(item):
+                        _open_collection(it),
+                ),
+            ]
+        )
+
+    def _run_collection_search() -> None:
+        query = (search_field.value or "").strip()
+        if not query:
+            search_status.value = "Escribe algo para buscar."
+            page.update()
+            return
+        search_button.disabled = True
+        search_status.value = "Buscando álbumes y listas…"
+        search_results_column.controls = []
+        page.update()
+
+        def worker() -> None:
+            try:
+                results = search_collections(query, limit=8)
+                search_results_column.controls = [
+                    _collection_result_row(it) for it in results
+                ]
+                search_status.value = (
+                    f"{len(results)} listas: toca «Ver canciones» "
+                    "para elegir las que quieras."
+                    if results
+                    else "Sin resultados. Prueba con otro nombre."
+                )
+            except DownloadError as exc:
+                search_status.value = f"⚠️ {exc}"
+            except Exception as exc:  # red de seguridad de la UI
+                search_status.value = f"⚠️ Error inesperado: {exc}"
+            finally:
+                search_button.disabled = False
+                page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _download_search_result(url: str) -> None:
         url_field.value = url
         page.update()
@@ -1160,7 +1427,7 @@ def _build_ui(page: ft.Page) -> None:
             ]
         )
 
-    def run_search() -> None:
+    def _run_song_search() -> None:
         query = (search_field.value or "").strip()
         if not query:
             search_status.value = "Escribe algo para buscar."
@@ -1207,6 +1474,14 @@ def _build_ui(page: ft.Page) -> None:
                 page.update()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def run_search() -> None:
+        if search_state["mode"] == "albums":
+            _run_collection_search()
+        else:
+            _run_song_search()
+
+    _set_search_mode("songs")
 
     # ------------------------------------------------------------------
     # Auto-actualización desde GitHub Releases (v1.6.0)
@@ -2214,6 +2489,7 @@ def _build_ui(page: ft.Page) -> None:
         ]
     else:
         quality_step_controls = [
+            ft.Row([mode_chip]),
             ft.Row([format_dropdown], spacing=10),
             ft.Row([quality_mode_dropdown], spacing=10),
             hint("MP3 sirve para todo. M4A guarda el audio "
@@ -2252,7 +2528,12 @@ def _build_ui(page: ft.Page) -> None:
                     ]
                 ),
                 ft.Row([search_field, search_button]),
-                ft.Row([search_duration_dropdown]),
+                ft.Row(
+                    [search_mode_songs_button,
+                     search_mode_albums_button],
+                    spacing=8,
+                ),
+                search_duration_row,
                 search_status,
                 search_results_column,
             ],
@@ -3832,23 +4113,36 @@ def _build_ui(page: ft.Page) -> None:
     def _save_playlist_dialog(_event=None) -> None:
         name = (playlist_name_field.value or "").strip()
         mode = playlist_dialog_state["mode"]
+        try:
+            if mode == "create":
+                playlist = library_store.create_playlist(
+                    name or "Nueva playlist"
+                )
+                log(f"📋 Playlist «{playlist['name']}» creada.")
+            elif mode == "rename" and playlist_dialog_state["id"]:
+                library_store.rename_playlist(
+                    playlist_dialog_state["id"], name
+                )
+            elif mode == "save_queue":
+                playlist = library_store.create_playlist(
+                    library_store.unique_playlist_name(
+                        name or "Mi mezcla"
+                    )
+                )
+                for track in player_state["queue"]:
+                    library_store.add_to_playlist(
+                        playlist["id"], track
+                    )
+                log(f"📋 Cola guardada como "
+                    f"«{playlist['name']}».")
+            else:
+                return
+        except ValueError as exc:
+            # Nombre duplicado: aviso claro y no se crea nada.
+            page.close(playlist_dialog)
+            _warn_playlist(str(exc))
+            return
         page.close(playlist_dialog)
-        if mode == "create":
-            playlist = library_store.create_playlist(
-                name or "Nueva playlist"
-            )
-            log(f"📋 Playlist «{playlist['name']}» creada.")
-        elif mode == "rename" and playlist_dialog_state["id"]:
-            library_store.rename_playlist(
-                playlist_dialog_state["id"], name
-            )
-        elif mode == "save_queue":
-            playlist = library_store.create_playlist(
-                name or "Mi mezcla"
-            )
-            for track in player_state["queue"]:
-                library_store.add_to_playlist(playlist["id"], track)
-            log(f"📋 Cola guardada como «{playlist['name']}».")
         _refresh_playlists_view()
         if explorer_state["filter"] == "playlists":
             _refresh_explorer()
@@ -3857,6 +4151,22 @@ def _build_ui(page: ft.Page) -> None:
         lambda _e: page.close(playlist_dialog)
     )
     playlist_dialog.actions[1].on_click = _save_playlist_dialog
+
+    # Aviso claro cuando el nombre ya existe (v3.0.1).
+    playlist_warn_text = ft.Text("")
+    playlist_warn_dialog = ft.AlertDialog(
+        title=ft.Text("Ese nombre ya existe"),
+        content=playlist_warn_text,
+        actions=[ft.TextButton("Entendido")],
+    )
+    playlist_warn_dialog.actions[0].on_click = (
+        lambda _e: page.close(playlist_warn_dialog)
+    )
+
+    def _warn_playlist(message: str) -> None:
+        playlist_warn_text.value = message
+        log(f"⚠️ {message}")
+        page.open(playlist_warn_dialog)
 
     add_to_playlist_state: dict = {"path": None}
     add_to_playlist_column = ft.Column(spacing=2, tight=True)
@@ -3897,7 +4207,9 @@ def _build_ui(page: ft.Page) -> None:
     def _add_to_new_playlist() -> None:
         path = add_to_playlist_state.get("path")
         page.close(add_to_playlist_dialog)
-        playlist = library_store.create_playlist("Nueva playlist")
+        playlist = library_store.create_playlist(
+            library_store.unique_playlist_name("Nueva playlist")
+        )
         if path:
             library_store.add_to_playlist(playlist["id"], path)
         log(f"📋 Playlist «{playlist['name']}» creada con la "
@@ -5157,6 +5469,95 @@ def _build_ui(page: ft.Page) -> None:
         except Exception:
             log("⚠️ El modo compacto es solo para PC.")
 
+    # Ayuda para principiantes (v3.0.1): guía en palabras
+    # sencillas, sin tecnicismos.
+    def _help_block(icon, title: str, body: str):
+        return ft.Row(
+            [
+                ft.Icon(icon, size=30, color=GREEN),
+                ft.Column(
+                    [
+                        ft.Text(title, size=16,
+                                weight=ft.FontWeight.BOLD),
+                        ft.Text(body, size=14),
+                    ],
+                    spacing=2, expand=True,
+                ),
+            ],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+    help_dialog = ft.AlertDialog(
+        title=ft.Text("¿Cómo funciona TubeAudio?"),
+        content=ft.Container(
+            content=ft.Column(
+                [
+                    _help_block(
+                        ft.Icons.MUSIC_NOTE,
+                        "1. Bajar una canción",
+                        "Ve a la pestaña «Música» y toca "
+                        "«Canciones». Escribe el nombre de la "
+                        "canción o del cantante, toca «Buscar» y "
+                        "luego «Descargar» en la que quieras. En "
+                        "unos segundos quedará guardada en tu "
+                        "carpeta de música.",
+                    ),
+                    _help_block(
+                        ft.Icons.ALBUM,
+                        "2. Bajar un disco o una lista entera",
+                        "En la misma pestaña toca «Álbumes / "
+                        "Playlists», busca el disco y toca «Ver "
+                        "canciones». Deja marcadas las que "
+                        "quieras y pulsa el botón grande de "
+                        "descargar: se bajan todas de una vez.",
+                    ),
+                    _help_block(
+                        ft.Icons.PLAY_CIRCLE,
+                        "3. Escuchar tu música sin internet",
+                        "Todo lo que bajas se queda guardado en "
+                        "el aparato. En la pestaña «Reproductor» "
+                        "puedes escuchar tu música cuando "
+                        "quieras, sin internet y sin gastar "
+                        "datos.",
+                    ),
+                    _help_block(
+                        ft.Icons.USB,
+                        "4. Música en un USB para el coche",
+                        "En el ordenador: abre la pestaña "
+                        "«Formatear USB» para preparar un "
+                        "pendrive y copiar tu música, o copia "
+                        "la carpeta de música al pendrive tal "
+                        "cual. Después solo hay que pinchar el "
+                        "pendrive en el coche.",
+                    ),
+                    _help_block(
+                        ft.Icons.SYSTEM_UPDATE,
+                        "5. Si algo no va, o para actualizar",
+                        "Cierra la app y ábrela otra vez: "
+                        "muchas veces basta con eso. Para tener "
+                        "la última versión, toca el botón de "
+                        "actualizar de arriba y sigue los "
+                        "pasos. Si sigue fallando, anota el "
+                        "mensaje que sale en pantalla.",
+                    ),
+                ],
+                spacing=14, scroll=ft.ScrollMode.AUTO,
+            ),
+            width=540, height=460,
+        ),
+        actions=[ft.TextButton("Cerrar")],
+    )
+    help_dialog.actions[0].on_click = (
+        lambda _e: page.close(help_dialog)
+    )
+    help_button = ft.IconButton(
+        ft.Icons.HELP_OUTLINE,
+        tooltip="Ayuda",
+        icon_size=26,
+        on_click=lambda _e: page.open(help_dialog),
+    )
+
     compact_button = ft.IconButton(
         ft.Icons.COMPRESS,
         tooltip="Modo compacto (PC)",
@@ -5178,6 +5579,7 @@ def _build_ui(page: ft.Page) -> None:
                 expand=True,
             ),
             compact_button,
+            help_button,
             update_button,
         ],
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -5356,6 +5758,7 @@ def _build_ui(page: ft.Page) -> None:
                 "url": saved["url"],
                 "playlist": saved["playlist"],
                 "usb": saved["usb"],
+                "subfolder": saved.get("subfolder"),
                 "title": saved["url"],
                 "status": "pending",
                 "error": "",

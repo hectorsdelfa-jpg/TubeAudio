@@ -85,11 +85,44 @@ def _save_playlists(playlists: list[dict]) -> bool:
     return _write_json("playlists.json", {"playlists": playlists})
 
 
+def _norm_playlist_name(name) -> str:
+    return " ".join(str(name or "").strip().casefold().split())
+
+
+def playlist_name_exists(name, exclude_id: str = None) -> bool:
+    """¿Ya hay una playlist con ese nombre (sin distinguir
+    mayúsculas ni espacios)?"""
+    target = _norm_playlist_name(name)
+    if not target:
+        return False
+    return any(
+        p["id"] != exclude_id
+        and _norm_playlist_name(p["name"]) == target
+        for p in list_playlists()
+    )
+
+
+def unique_playlist_name(base: str) -> str:
+    """Nombre libre a partir de uno dado: «X», «X 2», «X 3»…"""
+    name = (base or "").strip() or "Nueva playlist"
+    if not playlist_name_exists(name):
+        return name
+    counter = 2
+    while playlist_name_exists(f"{name} {counter}"):
+        counter += 1
+    return f"{name} {counter}"
+
+
 def create_playlist(name: str) -> dict:
+    clean = (name or "").strip() or "Nueva playlist"
+    if playlist_name_exists(clean):
+        raise ValueError(
+            f"Ya existe una playlist llamada «{clean}»."
+        )
     playlists = list_playlists()
     playlist = {
         "id": uuid.uuid4().hex[:12],
-        "name": (name or "").strip() or "Nueva playlist",
+        "name": clean,
         "tracks": [],
     }
     playlists.append(playlist)
@@ -98,12 +131,15 @@ def create_playlist(name: str) -> dict:
 
 
 def rename_playlist(playlist_id: str, name: str) -> bool:
+    clean = (name or "").strip()
+    if clean and playlist_name_exists(clean, exclude_id=playlist_id):
+        raise ValueError(
+            f"Ya existe una playlist llamada «{clean}»."
+        )
     playlists = list_playlists()
     for playlist in playlists:
         if playlist["id"] == playlist_id:
-            playlist["name"] = (
-                (name or "").strip() or playlist["name"]
-            )
+            playlist["name"] = clean or playlist["name"]
             return _save_playlists(playlists)
     return False
 

@@ -29,7 +29,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 REPO = "hectorsdelfa-jpg/TubeAudio"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
@@ -279,6 +279,30 @@ def _windows_ps1(
         "la carpeta de instalación.'); Stop-Process -Id "
         "$_.ProcessId -Force -ErrorAction SilentlyContinue }",
         "Start-Sleep -Milliseconds 800",
+        # Aunque los procesos mueran, el ejecutable puede seguir
+        # bloqueado unos instantes (antivirus, handles): se
+        # espera a poder abrirlo en exclusiva antes de copiar.
+        f"$DestExe = \"{install_dir}\\TubeAudio.exe\"",
+        "if (Test-Path $DestExe) {",
+        "    $Unlocked = $false",
+        "    for ($i = 0; $i -lt 30 -and -not $Unlocked; $i++) {",
+        "        try {",
+        "            $Probe = [System.IO.File]::Open($DestExe, "
+        "'Open', 'ReadWrite', 'None')",
+        "            $Probe.Close()",
+        "            $Unlocked = $true",
+        "        } catch {",
+        "            Start-Sleep -Milliseconds 500",
+        "        }",
+        "    }",
+        "    if ($Unlocked) {",
+        "        Write-UpdateLog 'El ejecutable de destino ya "
+        "está libre.'",
+        "    } else {",
+        "        Write-UpdateLog 'AVISO: el ejecutable siguió "
+        "bloqueado 15 s; se intenta la copia igualmente.'",
+        "    }",
+        "}",
         "$ExeItem = Get-ChildItem -Path "
         f'"{extract_dir}" -Filter \'TubeAudio.exe\' -Recurse '
         "-File -ErrorAction SilentlyContinue | "
