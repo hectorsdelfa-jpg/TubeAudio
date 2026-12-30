@@ -876,6 +876,7 @@ def _build_ui(page: ft.Page) -> None:
                 usb_drive=item["usb"],
                 cancel_event=item["cancel_event"],
                 download_range=item.get("range"),
+                title_hint=item.get("title"),
             )
         except DownloadError as exc:
             if item["cancel_event"].is_set():
@@ -1106,25 +1107,124 @@ def _build_ui(page: ft.Page) -> None:
 
     retry_failed_button.on_click = run_retry_failed
 
-    def _playlist_choice(download_playlist: bool):
-        def handler(_event) -> None:
-            page.close(playlist_dialog)
-            start_download(download_playlist)
+    # Flujo de enlace de playlist en 3 pasos (v3.0.6).
+    # Paso 1: si el enlace trae vídeo y lista, preguntar qué
+    # bajar. Paso 2: diálogo con el nombre de la playlist
+    # (sugerido: su título real de YouTube). Paso 3: extraer
+    # las pistas reales y encolarlas apuntando a la carpeta
+    # de la playlist, que además queda como playlist local
+    # del Reproductor al terminar la cola (nunca vacía: se
+    # crea con los archivos que hayan bajado).
+    playlist_link_state = {"playlist_url": "", "video_url": ""}
 
-        return handler
+    def _only_this_song(_event=None) -> None:
+        page.close(playlist_choice_dialog)
+        video_url = playlist_link_state.get("video_url") or ""
+        if video_url:
+            enqueue_download(video_url, False)
+        page.update()
 
-    playlist_dialog = ft.AlertDialog(
+    def _playlist_full_chosen(_event=None) -> None:
+        page.close(playlist_choice_dialog)
+        _open_playlist_name_dialog(
+            playlist_link_state.get("playlist_url") or ""
+        )
+
+    playlist_choice_dialog = ft.AlertDialog(
         title=ft.Text("Este enlace pertenece a una playlist"),
         content=ft.Text("¿Qué quieres descargar?"),
         actions=[
             ft.TextButton(
-                "Solo esta canción", on_click=_playlist_choice(False)
+                "Solo esta canción", on_click=_only_this_song
             ),
             ft.ElevatedButton(
-                "Playlist entera", on_click=_playlist_choice(True)
+                "Playlist completa",
+                on_click=_playlist_full_chosen,
             ),
         ],
     )
+
+    playlist_link_name_field = ft.TextField(
+        label="Nombre de la playlist", expand=True
+    )
+    playlist_name_dialog = ft.AlertDialog(
+        title=ft.Text("Descargar la playlist entera"),
+        content=ft.Column(
+            [
+                ft.Text(
+                    "Las canciones se guardarán en una carpeta "
+                    "con este nombre, dentro de tu carpeta de "
+                    "música, y la lista quedará también en el "
+                    "Reproductor."
+                ),
+                playlist_link_name_field,
+            ],
+            tight=True,
+        ),
+        actions=[
+            ft.TextButton(
+                "Cancelar",
+                on_click=lambda _e: page.close(
+                    playlist_name_dialog
+                ),
+            ),
+            ft.ElevatedButton(
+                "Descargar playlist",
+                on_click=lambda _e: _confirm_playlist_link(),
+            ),
+        ],
+    )
+
+    def _open_playlist_name_dialog(playlist_url: str) -> None:
+        playlist_link_state["playlist_url"] = playlist_url
+
+        def worker() -> None:
+            title = ""
+            try:
+                title, _channel = get_playlist_title(playlist_url)
+            except Exception:
+                title = ""
+            playlist_link_name_field.value = (
+                title or "Playlist de YouTube"
+            )
+            page.open(playlist_name_dialog)
+            page.update()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_playlist_link() -> None:
+        name = (playlist_link_name_field.value or "").strip()
+        page.close(playlist_name_dialog)
+        playlist_url = playlist_link_state.get("playlist_url") or ""
+        if not playlist_url:
+            return
+        if not name:
+            name = "Playlist de YouTube"
+
+        def worker() -> None:
+            try:
+                tracks = fetch_collection_tracks(playlist_url)
+            except Exception as exc:
+                log(f"⚠️ No pude leer esa playlist: {exc}")
+                return
+            if not tracks:
+                log("⚠️ Esa playlist no tiene canciones "
+                    "disponibles.")
+                return
+            subfolder = sanitize_filename(name) or "Playlist"
+            for track in tracks:
+                enqueue_download(
+                    track["url"], False, title=track["title"],
+                    subfolder=subfolder,
+                )
+            queue_session.setdefault("album_playlists", []).append({
+                "name": name,
+                "subfolder": subfolder,
+            })
+            log(f"💿 {len(tracks)} canciones de «{name}» "
+                "añadidas a la cola.")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def run_download(_event=None) -> None:
         url = (url_field.value or "").strip()
@@ -1136,9 +1236,26 @@ def _build_ui(page: ft.Page) -> None:
             return
         kind = classify_media_url(url)
         if kind == "youtube_playlist":
-            start_download(True)
+            # Enlace puro de playlist: directo al paso 2
+            # (nombre y descarga a su carpeta).
+            _open_playlist_name_dialog(
+                parse_playlist_link(url) or url
+            )
         elif kind == "youtube_song_with_list":
-            page.open(playlist_dialog)
+            # Paso 1: ¿solo esta canción o la playlist?
+            from urllib.parse import parse_qs, urlparse
+
+            video_id = (
+                parse_qs(urlparse(url).query).get("v") or [""]
+            )[0]
+            playlist_link_state["video_url"] = (
+                f"https://www.youtube.com/watch?v={video_id}"
+                if video_id else ""
+            )
+            playlist_link_state["playlist_url"] = (
+                parse_playlist_link(url) or url
+            )
+            page.open(playlist_choice_dialog)
         elif kind == "external":
             # SoundCloud, Bandcamp y demás sitios de yt-dlp:
             # que resuelva él si es pista o colección.

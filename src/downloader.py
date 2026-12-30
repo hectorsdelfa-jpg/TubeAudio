@@ -168,6 +168,22 @@ FORMAT_RELAX_CHAIN: tuple[str, ...] = ("bestaudio*/best*", "best")
 
 _FORMAT_ERROR_MARKERS = ("requested format is not available",)
 
+# Disparadores del rescate por otra versión (v3.0.6): más
+# amplios que los marcadores de bloqueo de la escalera,
+# porque aquí decide si merece la pena buscar otra subida.
+_RESCUE_MARKERS = (
+    "403",
+    "forbidden",
+    "unable to download video data",
+    "requested format is not available",
+)
+
+
+def _is_rescue_error(exc: BaseException) -> bool:
+    """True si el error final admite buscar otra subida."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _RESCUE_MARKERS)
+
 
 def _is_format_error(exc: BaseException) -> bool:
     """True si yt-dlp no encontró el formato pedido."""
@@ -2782,6 +2798,8 @@ def download(
     fade_seconds: int | None = None,
     download_range: tuple | None = None,
     remove_feat: bool | None = None,
+    title_hint: str | None = None,
+    artist_hint: str | None = None,
 ) -> DownloadResult:
     """
     Descarga el audio de `url` como MP3 en `output_dir`.
@@ -3079,41 +3097,48 @@ def download(
             "Descarga fallida."
         )
 
-    def _try_alternative_version(entry: dict, base_opts: dict) -> bool:
+    def _rescue_with_alternative(title: str, artist: str,
+                                 base_opts: dict,
+                                 failed_url: str) -> bool:
         """
-        Respaldo por búsqueda alternativa (v3.0.5): la pista
-        agotó clientes y formatos (403 o formato no
-        disponible), así que se busca otra subida del mismo
-        tema (título + artista, ytsearch) y se descarga esa,
-        avisando en la Consola. Solo se usa en el modo por
-        canciones de álbumes/playlists.
+        Rescate por otra versión (v3.0.5, generalizado en
+        v3.0.6): la pista agotó clientes y formatos, así que
+        se busca otra subida del mismo tema y se descarga
+        esa. Vale para álbumes/playlists Y para canciones
+        sueltas. Sin artista se busca solo por el título
+        (más candidatos). Cada paso queda registrado en la
+        Consola vía on_progress: nada falla en silencio.
         """
-        title = str(entry.get("title") or "").strip()
+        title = (title or "").strip()
         if not title:
             return False
-        artist = str(
-            entry.get("channel") or entry.get("uploader") or ""
-        ).strip()
-        failed_id = str(entry.get("id") or "")
-        if on_progress is not None:
-            on_progress(
-                "processing", None,
-                "🔁 Reintentando con otra versión de la "
-                f"canción: {title}…",
-            )
+        artist = (artist or "").strip()
+        query = f"{title} {artist}".strip()
+        failed_id = _video_id_from_watch_url(failed_url)
+
+        def _say(text: str) -> None:
+            if on_progress is not None:
+                on_progress("processing", None, text)
+
+        _say(f"🔎 Buscando otra versión para: {query}")
         try:
             candidates = search_videos(
-                f"{title} {artist}".strip(), limit=3
+                query, limit=3 if artist else 5
             )
         except Exception:
-            return False
+            candidates = []
         for cand in candidates:
             cand_url = str(cand.get("url") or "")
             if not cand_url:
                 continue
             cand_id = _video_id_from_watch_url(cand_url)
             if failed_id and cand_id == failed_id:
-                continue  # la misma subida que acaba de fallar
+                continue  # la subida que acaba de fallar, fuera
+            _say(
+                "🔁 Reintentando con otra versión de la "
+                f"canción: {cand.get('title') or title} "
+                f"({cand_id or '?'})"
+            )
             alt_opts = dict(base_opts)
             alt_opts.pop("playlist_items", None)
             try:
@@ -3121,7 +3146,31 @@ def download(
                 return True
             except Exception:
                 continue
+        _say(
+            "⚠️ No se encontraron otras subidas válidas "
+            f"para: {title}"
+        )
         return False
+
+    def _probe_title(url: str) -> tuple[str, str]:
+        """Título y artista de una URL sin descargar (o vacío)."""
+        try:
+            with yt_dlp.YoutubeDL({
+                "extract_flat": True,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+            }) as ydl:
+                meta = ydl.extract_info(url, download=False)
+        except Exception:
+            return "", ""
+        if not isinstance(meta, dict):
+            return "", ""
+        return (
+            str(meta.get("title") or ""),
+            str(meta.get("channel") or meta.get("uploader")
+                or ""),
+        )
 
     failures: list[dict] = []
     info = None
@@ -3181,12 +3230,14 @@ def download(
                     # 403 o sin el formato pedido, antes de
                     # darla por fallida se busca otra subida
                     # del mismo tema y se descarga esa.
-                    rescued = (
-                        (_is_block_error(exc)
-                         or _is_format_error(exc))
-                        and _try_alternative_version(
-                            entry, entry_opts)
-                    )
+                    rescued = _is_rescue_error(exc) and \
+                        _rescue_with_alternative(
+                            entry_title,
+                            str(entry.get("channel")
+                                or entry.get("uploader") or ""),
+                            entry_opts,
+                            str(entry.get("url") or clean_url),
+                        )
                     if not rescued:
                         entry_url = str(entry.get("url") or "")
                         if not entry_url and entry.get("id") \
@@ -3222,9 +3273,34 @@ def download(
         except Exception as exc:  # yt-dlp lanza varios tipos
             if is_android() and _is_write_permission_error(exc):
                 raise DownloadError(ANDROID_WRITE_ERROR_MESSAGE) from exc
-            raise DownloadError(
-                f"No se pudo completar la descarga: {exc}"
-            ) from exc
+            # Rescate por otra versión también en canciones
+            # sueltas (v3.0.6): la cola baja los álbumes pista
+            # a pista por ESTA rama, y en la v3.0.5 el rescate
+            # solo existía en la rama de playlist entera, así
+            # que nunca se disparaba desde el buscador de
+            # Álbumes. El título sale de la pista que da la
+            # interfaz o, si no, de leer los datos del enlace.
+            rescued = False
+            if _is_rescue_error(exc):
+                hint = (
+                    title_hint
+                    if title_hint
+                    and not title_hint.startswith("http")
+                    else ""
+                )
+                artist = artist_hint or ""
+                if not hint:
+                    hint, artist = _probe_title(clean_url)
+                if hint:
+                    rescued = _rescue_with_alternative(
+                        hint, artist, opts, clean_url
+                    )
+                    if rescued:
+                        info = {"title": hint}
+            if not rescued:
+                raise DownloadError(
+                    f"No se pudo completar la descarga: {exc}"
+                ) from exc
 
     playlist_title = ""
     if isinstance(info, dict):

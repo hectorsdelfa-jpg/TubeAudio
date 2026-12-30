@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.6] - 2026-12-30
+
+### Fixed
+- **El rescate por otra versión no se disparaba en los álbumes**: en la v3.0.5 el rescate solo existía en la rama de «playlist entera en una sola llamada», pero la app baja los álbumes canción a canción como elementos separados de la cola, y esa rama no tenía rescate: la pista agotaba los métodos y moría sin más. Ahora el rescate vive en **las dos ramas** (playlist entera y canción suelta), se activa con cualquier error que contenga 403, Forbidden, «unable to download video data» o «Requested format is not available», busca solo por el título si la pista no trae artista, y **registra cada paso en la Consola**: «🔎 Buscando otra versión para: …», «🔁 Reintentando con otra versión de la canción: …» o «⚠️ No se encontraron otras subidas válidas para: …». Nada falla en silencio.
+- **Pegar un enlace de playlist no bajaba la playlist**: el flujo nuevo es exacto en 3 pasos. Si el enlace trae vídeo y lista, primero pregunta «Solo esta canción» o «Playlist completa»; después muestra el diálogo de nombre con el título real de la playlist de YouTube ya sugerido; y al confirmar extrae las pistas reales y las mete en la cola apuntando a una carpeta con ese nombre, creando además la playlist local en el Reproductor con las canciones descargadas (nunca vacía). El enlace puro de playlist entra directo en el paso del nombre. «Solo esta canción» encola únicamente ese vídeo, sin carpeta ni lista.
+
 ## [3.0.5] - 2026-12-30
 
 ### Fixed
