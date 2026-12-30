@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.2] - 2026-12-30
+
+### Fixed
+- **Actualizador de Windows, arreglo definitivo del arranque y el reinicio**: al actualizar de la v3.0.0 a la v3.0.1 la app se cerraba y el ayudante ni siquiera arrancaba (no se creaba `tubeaudio_update.log`), porque PowerShell se lanzaba desacoplado desde Python justo antes de salir y moría con el proceso padre; ejecutado a mano, el mismo script actualizaba perfectamente. Ahora Python genera un lanzador intermedio `%TEMP%\launch_tubeaudio_update.cmd` y lo abre de forma totalmente independiente (`os.startfile`, o `cmd /c start` con grupo nuevo y sin ventana); el .cmd llama a PowerShell por su ruta completa (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), Python deja constancia en `%TEMP%\tubeaudio_launcher.log` y espera 1,5 s reales antes de cerrar la app. Dentro del ayudante: anota al arrancar la hora, el PID esperado y las rutas; tras una copia correcta (< 8) espera 5 s, relanza con la carpeta de trabajo, comprueba a los 2 s que la app está en marcha y, si no lo está, la relanza con explorer.exe (todo anotado en el registro). Los temporales, incluido el .cmd, solo se limpian al final de una actualización buena. Nota: el salto a esta versión desde la v3.0.1 lo sigue lanzando el actualizador antiguo de la v3.0.1, así que puede tocar instalar la v3.0.2 a mano una última vez; a partir de ella, las actualizaciones ya usan el lanzador nuevo.
+
 ## [3.0.1] - 2026-12-30
 
 ### Added

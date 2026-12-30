@@ -29,7 +29,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 REPO = "hectorsdelfa-jpg/TubeAudio"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
@@ -211,23 +211,50 @@ def can_self_update() -> bool:
     return False
 
 
-def _windows_detach_flags() -> int:
-    """Flags para lanzar el ayudante totalmente desacoplado.
+def _launcher_flags() -> int:
+    """Flags para lanzar el .cmd SIN ligarlo a esta app.
 
-    Sin DETACHED_PROCESS + CREATE_NO_WINDOW, el .bat de la
-    v2.0.2 quedaba ligado a la ventana de la app: al cerrarse
-    esta, la copia se hacía con el proceso aún vivo (robocopy
-    sobre archivos bloqueados) y el nuevo TubeAudio.exe arrancaba
-    mientras el antiguo seguía en memoria, enseñando el error de
-    «ya hay un proceso iniciado» y la pantalla en blanco. Los
-    valores literales son los de la API de Windows, para que el
-    cálculo sea el mismo en cualquier plataforma.
+    Nada de DETACHED_PROCESS (v3.0.2): lanzando powershell.exe
+    desacoplado y saliendo al instante con os._exit(0), el
+    ayudante moría con el proceso padre antes de arrancar (el
+    salto v3.0.0 → v3.0.1 ni siquiera creó el registro). El
+    .cmd intermedio, abierto con os.startfile (ShellExecute) o
+    con `cmd /c start`, queda fuera del árbol de la app y
+    sobrevive a su cierre. Los valores literales son los de la
+    API de Windows, iguales en cualquier plataforma.
     """
     flags = 0
-    flags |= getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
     flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return flags
+
+
+POWERSHELL_FULL_PATH = (
+    r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+)
+
+
+def _launch_update_launcher(cmd_path: Path) -> None:
+    """Abre el .cmd lanzador de forma totalmente independiente.
+
+    Primero os.startfile (ShellExecute: el .cmd nace fuera del
+    árbol de procesos de la app); si no está disponible, el
+    clásico `cmd.exe /c start "" /min` con grupo nuevo y sin
+    ventana.
+    """
+    startfile = getattr(os, "startfile", None)
+    if startfile is not None:
+        startfile(str(cmd_path))
+        return
+    subprocess.Popen(
+        ["cmd.exe", "/c", "start", "", "/min", str(cmd_path)],
+        creationflags=_launcher_flags(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        cwd=tempfile.gettempdir(),
+    )
 
 
 def _windows_ps1(
@@ -265,8 +292,8 @@ def _windows_ps1(
         "function Write-UpdateLog($Msg) { Add-Content -Path "
         "$LogPath -Value ((Get-Date -Format "
         "'yyyy-MM-dd HH:mm:ss') + ' ' + $Msg) }",
-        "Write-UpdateLog '=== Actualización de TubeAudio: "
-        "inicio ==='",
+        f"Write-UpdateLog '=== Inicio: PID esperado {pid}, "
+        f"origen {extract_dir}, destino {install_dir} ==='",
         f"while (Get-Process -Id {pid} -ErrorAction "
         "SilentlyContinue) { Start-Sleep -Milliseconds 500 }",
         "Write-UpdateLog 'El proceso principal ya se cerró.'",
@@ -340,6 +367,11 @@ def _windows_ps1(
         "| Out-Null",
         "    exit 1",
         "}",
+        # Reinicio garantizado (v3.0.2): 5 s de margen para
+        # que Windows suelte todos los manejadores, arranque
+        # con la carpeta de trabajo y comprobación a los 2 s
+        # con respaldo de explorer.exe si no arrancó.
+        "Start-Sleep -Seconds 5",
         "try {",
         f'    $NewProc = Start-Process -FilePath "{exe}" '
         f'-WorkingDirectory "{install_dir}" -PassThru '
@@ -350,10 +382,23 @@ def _windows_ps1(
         "} catch {",
         "    Write-UpdateLog ('El relanzado directo falló: ' "
         "+ $_.Exception.Message)",
+        "}",
+        "Start-Sleep -Seconds 2",
+        "$Running = Get-CimInstance Win32_Process | "
+        "Where-Object { $_.ExecutablePath -eq "
+        f'"{exe}" }}',
+        "if ($Running) {",
+        "    Write-UpdateLog 'Comprobado: la app está en "
+        "marcha de nuevo.'",
+        "} else {",
+        "    Write-UpdateLog 'La app no arrancó sola; se "
+        "relanza con explorer.exe.'",
         f'    & explorer.exe "{exe}"',
         "    Write-UpdateLog ('Relanzada con explorer.exe a "
         "las ' + (Get-Date -Format 'HH:mm:ss') + '.')",
         "}",
+        "Remove-Item -Force (Join-Path $env:TEMP "
+        "'launch_tubeaudio_update.cmd')",
         f'Remove-Item -Recurse -Force "{work_dir}"',
         "Remove-Item -Force $MyInvocation.MyCommand.Path",
         "Write-UpdateLog '=== Actualización aplicada y "
@@ -435,20 +480,40 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
                 ),
                 encoding="utf-8",
             )
-            subprocess.Popen(
-                [
-                    "powershell.exe", "-NoProfile",
-                    "-ExecutionPolicy", "Bypass",
-                    "-WindowStyle", "Hidden",
-                    "-File", str(ps1_path),
-                ],
-                creationflags=_windows_detach_flags(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                cwd=tempfile.gettempdir(),
+            # Lanzador intermedio (v3.0.2): el .ps1 ya no se
+            # abre desacoplado desde aquí (moría con la app al
+            # salir); lo abre un .cmd independiente que llama a
+            # PowerShell por su ruta completa.
+            cmd_path = (
+                Path(tempfile.gettempdir())
+                / "launch_tubeaudio_update.cmd"
             )
+            cmd_path.write_text(
+                "@echo off\r\n"
+                f'"{POWERSHELL_FULL_PATH}" -NoProfile '
+                "-ExecutionPolicy Bypass -WindowStyle Hidden "
+                f'-File "{ps1_path}"\r\n',
+                encoding="utf-8",
+            )
+            # Constancia del lanzamiento, escrita por Python
+            # antes de cerrar (si este registro existe y el de
+            # la actualización no, el problema está en el .cmd).
+            try:
+                launcher_log = (
+                    Path(tempfile.gettempdir())
+                    / "tubeaudio_launcher.log"
+                )
+                with launcher_log.open(
+                    "a", encoding="utf-8"
+                ) as handle:
+                    handle.write(
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
+                        f"Lanzador abierto: {cmd_path} "
+                        f"(ayudante: {ps1_path})\n"
+                    )
+            except OSError:
+                pass
+            _launch_update_launcher(cmd_path)
         else:
             extract_dir = work_dir / "extract"
             extract_dir.mkdir(parents=True, exist_ok=True)
@@ -477,10 +542,12 @@ def download_and_apply_update(asset_info: dict, progress_cb=None):
         shutil.rmtree(work_dir, ignore_errors=True)
         raise UpdateError(f"No se pudo preparar la actualización: {exc}") from exc
 
-    # El ayudante ya está en marcha, desacoplado y esperando a
-    # que este proceso desaparezca: le damos un instante para
-    # asentarse y salimos del todo (cerrando la ventana, los
-    # puertos y los bloqueos de archivos) para que pueda
-    # sustituir la instalación y relanzar la app nueva.
-    time.sleep(0.5)
+    # El lanzador ya está abierto y el ayudante espera a que
+    # este proceso desaparezca: 1,5 s de margen real para que
+    # Windows arranque el .cmd/PowerShell (v3.0.2; con 0,5 s y
+    # el lanzamiento desacoplado el ayudante ni nacía) y
+    # salimos del todo (cerrando la ventana, los puertos y los
+    # bloqueos de archivos) para que pueda sustituir la
+    # instalación y relanzar la app nueva.
+    time.sleep(1.5)
     os._exit(0)
